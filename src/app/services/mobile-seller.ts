@@ -1,11 +1,11 @@
 'use server';
 
-import { revalidateTag } from 'next/cache';
-
-import { cacheTags } from '@/lib/cache-tags';
 import { calculatePrice } from '@/lib/money';
 import { notifyEvent } from '@/lib/notify';
 import { getPayloadClient } from '@/lib/payload';
+import { resolveId } from '@/lib/payload-utils';
+import { publishStockRefresh } from '@/lib/publish-stock-refresh';
+import { lockStockForUpdate } from '@/lib/stock-locks';
 
 export interface MobileInventoryItem {
   id: number;
@@ -53,6 +53,25 @@ export async function getMobileSellerInventory(sellerId: number): Promise<Mobile
   });
 }
 
+async function lockTransfer(
+  payload: Awaited<ReturnType<typeof getPayloadClient>>,
+  transactionID: string | number,
+  ownerId: number,
+  sellerId: number,
+  variantIds: number[],
+) {
+  const seller = await payload.findByID({
+    collection: 'users',
+    id: sellerId,
+    depth: 0,
+    overrideAccess: true,
+    req: { transactionID },
+  });
+  if (seller?.role !== 'seller' || resolveId(seller.owner) !== ownerId) throw new Error('Vendedor no encontrado');
+  await lockStockForUpdate(payload.db.sessions, transactionID, ownerId, variantIds, sellerId);
+  return seller.name;
+}
+
 export async function dispatchStockToMobileSeller(
   sellerId: number,
   ownerId: number,
@@ -68,8 +87,10 @@ export async function dispatchStockToMobileSeller(
     throw new Error('No se pudo iniciar la transacción de base de datos');
   }
 
+  const names: string[] = [];
   try {
     const variantIds = activeItems.map((item) => item.variantId);
+    await lockTransfer(payload, transactionID, ownerId, sellerId, variantIds);
 
     const [variantsResult, inventoryResult] = await Promise.all([
       payload.find({
@@ -85,7 +106,7 @@ export async function dispatchStockToMobileSeller(
       payload.find({
         collection: 'mobile-seller-inventory',
         where: {
-          and: [{ seller: { equals: sellerId } }, { variant: { in: variantIds } }],
+          and: [{ owner: { equals: ownerId } }, { seller: { equals: sellerId } }, { variant: { in: variantIds } }],
         },
         limit: variantIds.length,
         overrideAccess: true,
@@ -101,14 +122,12 @@ export async function dispatchStockToMobileSeller(
       }),
     );
 
-    const dispatchedProductNames: string[] = [];
-
     for (const item of activeItems) {
       const variant = variantMap.get(item.variantId);
       if (!variant) throw new Error(`Variante ${item.variantId} no encontrada`);
 
       const productName = typeof variant.product === 'object' ? variant.product.name : `Variante ${item.variantId}`;
-      dispatchedProductNames.push(`${item.quantity}x ${productName}`);
+      names.push(`${item.quantity}x ${productName}`);
 
       const warehouseStock = variant.stock;
 
@@ -133,15 +152,16 @@ export async function dispatchStockToMobileSeller(
       const existingInventory = inventoryMap.get(item.variantId);
 
       if (existingInventory) {
+        existingInventory.quantity += item.quantity;
         await payload.update({
           collection: 'mobile-seller-inventory',
           id: existingInventory.id,
-          data: { quantity: existingInventory.quantity + item.quantity },
+          data: { quantity: existingInventory.quantity },
           overrideAccess: true,
           req: { transactionID },
         });
       } else {
-        await payload.create({
+        const inventory = await payload.create({
           collection: 'mobile-seller-inventory',
           data: {
             seller: sellerId,
@@ -152,6 +172,7 @@ export async function dispatchStockToMobileSeller(
           overrideAccess: true,
           req: { transactionID },
         });
+        inventoryMap.set(item.variantId, inventory);
       }
 
       await payload.create({
@@ -178,23 +199,7 @@ export async function dispatchStockToMobileSeller(
     throw error;
   }
 
-  const variantsResult = await payload.find({
-    collection: 'product-variants',
-    where: {
-      and: [{ id: { in: activeItems.map((i) => i.variantId) } }, { owner: { equals: ownerId } }],
-    },
-    depth: 1,
-    limit: activeItems.length,
-    overrideAccess: true,
-  });
-  const variantMapForNotif = new Map(variantsResult.docs.map((v) => [v.id, v]));
-
-  const names = activeItems.map((item) => {
-    const variant = variantMapForNotif.get(item.variantId);
-    const productName = typeof variant?.product === 'object' ? variant.product.name : `Variante ${item.variantId}`;
-    return `${item.quantity}x ${productName}`;
-  });
-
+  await publishStockRefresh(ownerId);
   if (names.length > 0) {
     const summary = names.length <= 3 ? names.join(', ') : `${names.slice(0, 2).join(', ')} y ${names.length - 2} más`;
 
@@ -207,12 +212,6 @@ export async function dispatchStockToMobileSeller(
       metadata: { sellerId, ownerId, items },
     });
   }
-
-  try {
-    revalidateTag(cacheTags.products(ownerId));
-    revalidateTag(cacheTags.saleOptions(ownerId));
-    revalidateTag(cacheTags.history(ownerId));
-  } catch {}
 }
 
 export async function returnStockFromMobileSeller(
@@ -230,8 +229,11 @@ export async function returnStockFromMobileSeller(
     throw new Error('No se pudo iniciar la transacción de base de datos');
   }
 
+  const returnedProductNames: string[] = [];
+  let sellerName: string;
   try {
     const variantIds = activeItems.map((item) => item.variantId);
+    sellerName = await lockTransfer(payload, transactionID, ownerId, sellerId, variantIds);
 
     const [variantsResult, inventoryResult] = await Promise.all([
       payload.find({
@@ -247,7 +249,7 @@ export async function returnStockFromMobileSeller(
       payload.find({
         collection: 'mobile-seller-inventory',
         where: {
-          and: [{ seller: { equals: sellerId } }, { variant: { in: variantIds } }],
+          and: [{ owner: { equals: ownerId } }, { seller: { equals: sellerId } }, { variant: { in: variantIds } }],
         },
         limit: variantIds.length,
         overrideAccess: true,
@@ -279,6 +281,8 @@ export async function returnStockFromMobileSeller(
       const variant = variantMap.get(item.variantId);
       if (!variant) throw new Error(`Variante ${item.variantId} no encontrada`);
 
+      const productName = typeof variant.product === 'object' ? variant.product.name : `Variante ${item.variantId}`;
+      returnedProductNames.push(`${item.quantity}x ${productName}`);
       const warehouseStock = variant.stock;
       const newWarehouseStock = warehouseStock + item.quantity;
       variant.stock = newWarehouseStock;
@@ -326,28 +330,7 @@ export async function returnStockFromMobileSeller(
     throw error;
   }
 
-  const sellerUser = await payload.findByID({
-    collection: 'users',
-    id: sellerId,
-    overrideAccess: true,
-  });
-  const sellerName = sellerUser?.name ?? 'Vendedor';
-
-  const variantsResult = await payload.find({
-    collection: 'product-variants',
-    where: { id: { in: activeItems.map((i) => i.variantId) } },
-    depth: 1,
-    limit: activeItems.length,
-    overrideAccess: true,
-  });
-  const variantMapForNotif = new Map(variantsResult.docs.map((v) => [v.id, v]));
-
-  const returnedProductNames = activeItems.map((item) => {
-    const variant = variantMapForNotif.get(item.variantId);
-    const productName = typeof variant?.product === 'object' ? variant.product.name : `Variante ${item.variantId}`;
-    return `${item.quantity}x ${productName}`;
-  });
-
+  await publishStockRefresh(ownerId);
   if (returnedProductNames.length > 0) {
     const summary =
       returnedProductNames.length <= 3
@@ -363,12 +346,6 @@ export async function returnStockFromMobileSeller(
       metadata: { sellerId, ownerId, items },
     });
   }
-
-  try {
-    revalidateTag(cacheTags.products(ownerId));
-    revalidateTag(cacheTags.saleOptions(ownerId));
-    revalidateTag(cacheTags.history(ownerId));
-  } catch {}
 }
 
 export interface SellerInventorySummary {

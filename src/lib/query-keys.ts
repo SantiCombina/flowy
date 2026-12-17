@@ -12,7 +12,10 @@ export type MovementType =
   | 'sale_edit';
 
 export const queryKeys = {
+  stockBalances: (ownerId: number, sellerId: number, userId: number) =>
+    ['stockBalances', { ownerId, sellerId, userId }] as const,
   products: {
+    catalog: (ownerId: number, userId: number) => ['products', 'catalog', { ownerId, userId }] as const,
     list: (search: string, page: number) => ['products', { search, page }] as const,
     detail: (id: number | undefined) => ['products', 'detail', id] as const,
     demand: () => ['products', 'demand'] as const,
@@ -22,7 +25,8 @@ export const queryKeys = {
       if (params) return ['sales', 'list', params] as const;
       return ['sales'] as const;
     },
-    options: (role: 'seller' | 'owner', sellerId?: number) => ['saleOptions', { role, sellerId }] as const,
+    options: (ownerId: number, sellerId: number, userId: number) =>
+      ['saleOptions', { ownerId, sellerId, userId }] as const,
   },
   budgets: {
     list: (params?: GetBudgetsListValues) => {

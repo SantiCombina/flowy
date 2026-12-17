@@ -7,6 +7,8 @@ import { cacheTags } from '@/lib/cache-tags';
 import { acquireTenantLock, type LockContext, type LockDependencies } from '@/lib/entitlements/locks';
 import { calculatePrice, multiplyMoney, roundMoney } from '@/lib/money';
 import { resolveId } from '@/lib/payload-utils';
+import { publishStockRefresh } from '@/lib/publish-stock-refresh';
+import { lockStockForUpdate } from '@/lib/stock-locks';
 import { formatCurrency } from '@/lib/utils';
 import type { Budget, ProductVariant, Sale } from '@/payload-types';
 import type { BudgetValues } from '@/schemas/budgets/budget-schema';
@@ -555,7 +557,7 @@ export async function getBudgetConvertData(
     payload.find({
       collection: 'mobile-seller-inventory',
       where: {
-        and: [{ seller: { equals: sellerId } }, { variant: { in: variantIds } }],
+        and: [{ owner: { equals: ownerId } }, { seller: { equals: sellerId } }, { variant: { in: variantIds } }],
       },
       limit: variantIds.length,
       overrideAccess: true,
@@ -620,6 +622,7 @@ export interface ConvertBudgetDependencies {
   now: string;
   lock: LockDependencies;
   lockContext: LockContext;
+  lockStock(variantIds: number[]): Promise<void>;
   findBudgetById(args: unknown): Promise<Budget>;
   findVariants(args: unknown): Promise<{ docs: ProductVariant[] }>;
   updateVariant(args: unknown): Promise<ProductVariant>;
@@ -639,19 +642,36 @@ export async function convertBudgetToSale(
   options: { clientId?: number; notes?: string; immediateDelivery?: boolean },
   dependencies?: ConvertBudgetDependencies,
 ): Promise<Sale> {
-  if (dependencies) {
-    return runConvertBudgetToSale(budgetId, sellerId, ownerId, options, dependencies);
-  }
-
-  const deps = await defaultConvertBudgetDependencies(ownerId);
+  const deps = dependencies ?? (await defaultConvertBudgetDependencies(ownerId));
+  let result: Awaited<ReturnType<typeof runConvertBudgetToSale>>;
   try {
-    const sale = await runConvertBudgetToSale(budgetId, sellerId, ownerId, options, deps);
+    result = await runConvertBudgetToSale(budgetId, sellerId, ownerId, options, deps);
     await deps.commit();
-    return sale;
   } catch (error) {
     await deps.rollback();
     throw error;
   }
+
+  await publishStockRefresh(ownerId);
+  const { sale, sellerName } = result;
+  const total = sale.total;
+  try {
+    revalidateTag(cacheTags.budgets());
+    revalidateTag(cacheTags.sales(sellerId));
+    revalidateTag(cacheTags.sales(ownerId));
+  } catch {}
+  try {
+    await deps.notifyEvent({
+      recipientId: ownerId,
+      ownerId,
+      sellerId,
+      type: 'sale_created',
+      title: 'Nueva venta',
+      body: `Nueva venta de ${sellerName} por ${formatCurrency(total)}`,
+      metadata: { saleId: sale.id, total, sellerId, sourceBudget: budgetId },
+    });
+  } catch {}
+  return sale;
 }
 
 async function runConvertBudgetToSale(
@@ -660,7 +680,7 @@ async function runConvertBudgetToSale(
   ownerId: number,
   options: { clientId?: number; notes?: string; immediateDelivery?: boolean },
   dependencies: ConvertBudgetDependencies,
-): Promise<Sale> {
+): Promise<{ sale: Sale; sellerName: string }> {
   await acquireTenantLock(dependencies.lock, dependencies.lockContext);
 
   const budget = await dependencies.findBudgetById({
@@ -682,6 +702,7 @@ async function runConvertBudgetToSale(
   }
 
   const variantIds = budget.items.map((item) => resolveId(item.variant) ?? 0);
+  await dependencies.lockStock(variantIds);
   const variantsResult = await dependencies.findVariants({
     collection: 'product-variants',
     where: {
@@ -779,34 +800,24 @@ async function runConvertBudgetToSale(
     req: { transactionID: dependencies.transactionID },
   });
 
-  await dependencies.notifyEvent({
-    recipientId: ownerId,
-    ownerId,
-    sellerId,
-    type: 'sale_created',
-    title: 'Nueva venta',
-    body: `Nueva venta de ${sellerUser.name} por ${formatCurrency(total)}`,
-    metadata: { saleId: sale.id, total, sellerId, sourceBudget: budgetId },
-  });
-
-  return sale;
+  return { sale, sellerName: sellerUser.name };
 }
 
 async function defaultConvertBudgetDependencies(ownerId: number): Promise<ConvertBudgetDependencies> {
   const payload = await getPayloadClient();
+  const { defaultLockDependencies } = await import('@/lib/entitlements/locks');
+  const lock = await defaultLockDependencies();
   const transactionID = await payload.db.beginTransaction();
   if (!transactionID) {
     throw new Error('No se pudo iniciar la transacción de base de datos');
   }
-
-  const { defaultLockDependencies } = await import('@/lib/entitlements/locks');
-  const lock = await defaultLockDependencies();
 
   return {
     transactionID,
     now: new Date().toISOString(),
     lock,
     lockContext: { transactionID, tenantId: ownerId },
+    lockStock: (variantIds) => lockStockForUpdate(payload.db.sessions, transactionID, ownerId, variantIds),
     findBudgetById: async (args) => payload.findByID(args as never) as unknown as Promise<Budget>,
     findVariants: async (args) =>
       payload.find(args as never) as unknown as Promise<{

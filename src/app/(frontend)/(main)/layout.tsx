@@ -51,6 +51,7 @@ export default async function MainLayout({ children }: { children: React.ReactNo
     <UserProvider
       user={{
         id: user.id,
+        ownerId: user.role === 'owner' ? user.id : typeof user.owner === 'number' ? user.owner : user.owner?.id,
         name: user.name,
         email: user.email,
         role: user.role,

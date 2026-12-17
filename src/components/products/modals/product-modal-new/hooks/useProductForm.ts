@@ -1,5 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { useState, useEffect, useCallback } from 'react';
+import { useAction } from 'next-safe-action/hooks';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useForm, useFieldArray } from 'react-hook-form';
 import { toast } from 'sonner';
 
@@ -7,15 +8,15 @@ import { useInvalidateQueries } from '@/hooks/use-invalidate-queries';
 import { useServerActionQuery } from '@/hooks/use-server-action-query';
 import { convertToWebP } from '@/lib/image-utils';
 import { queryKeys } from '@/lib/query-keys';
+import { stockEdit, findStockConflicts, type StockConflict } from '@/lib/stock-balances';
 import type { ProductVariant } from '@/payload-types';
+import type { ProductEditValues } from '@/schemas/products/product-edit-schema';
 import { productSchema, type ProductFormData } from '@/schemas/products/product-schema';
 
 import {
   createProductAction,
-  updateProductAction,
+  saveProductEditAction,
   createVariantAction,
-  updateVariantAction,
-  deleteVariantAction,
   getProductByIdAction,
 } from '../../../actions';
 import { deleteMediaAction } from '../../../media-actions';
@@ -72,11 +73,22 @@ export function useProductForm({ productId, isOpen, onSuccess, onClose }: UsePro
   const isEditing = !!productId;
   const [isSubmitting, setIsSubmitting] = useState(false);
   const { invalidateQueries } = useInvalidateQueries();
-  const { data, isLoading } = useServerActionQuery({
+  const [conflicts, setConflicts] = useState<StockConflict[]>([]);
+  const originalFields = useRef<ProductFormData | null>(null);
+  const uploaded = useRef<{ file: File; id: number } | null>(null);
+  const original = useRef<Map<number, number> | null>(null);
+  const { executeAsync: getProductById, isExecuting: getProductByIdPending } = useAction(getProductByIdAction);
+  const { executeAsync: createProduct, isExecuting: createProductPending } = useAction(createProductAction);
+  const { executeAsync: saveEdit, isExecuting: savingEdit } = useAction(saveProductEditAction);
+  const { executeAsync: createVariant, isExecuting: createVariantPending } = useAction(createVariantAction);
+  const { executeAsync: deleteMedia, isExecuting: deleteMediaPending } = useAction(deleteMediaAction);
+  const { data, isLoading, isFetching, isError, refetch } = useServerActionQuery({
     queryKey: queryKeys.products.detail(productId),
-    queryFn: () => getProductByIdAction({ id: productId! }),
+    queryFn: async () => (await getProductById({ id: productId! })) ?? {},
     enabled: isEditing && !!productId && isOpen,
-    staleTime: 30_000,
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnMount: 'always',
   });
   const [variantsToDelete, setVariantsToDelete] = useState<number[]>([]);
   const [currentImageId, setCurrentImageId] = useState<number | undefined>(undefined);
@@ -109,7 +121,8 @@ export function useProductForm({ productId, isOpen, onSuccess, onClose }: UsePro
   }, []);
 
   useEffect(() => {
-    if (!isEditing || !productId || !data?.success) return;
+    if (!isOpen || !isEditing || !productId || !data?.success || isFetching || isError || original.current) return;
+    original.current = new Map(data.variants.map((variant) => [variant.id, variant.stock]));
 
     queueMicrotask(() => {
       const product = data.product;
@@ -132,11 +145,16 @@ export function useProductForm({ productId, isOpen, onSuccess, onClose }: UsePro
         })),
       });
 
+      originalFields.current = structuredClone(form.getValues());
       loadImageFromProduct(product);
     });
-  }, [isEditing, productId, data, form.reset, loadImageFromProduct]);
+  }, [isOpen, isEditing, productId, data, isFetching, isError, form, loadImageFromProduct]);
 
   const handleClose = () => {
+    original.current = null;
+    originalFields.current = null;
+    uploaded.current = null;
+    setConflicts([]);
     form.reset(EMPTY_PRODUCT_FORM_VALUES);
     setVariantsToDelete([]);
     setCurrentImageId(undefined);
@@ -147,10 +165,8 @@ export function useProductForm({ productId, isOpen, onSuccess, onClose }: UsePro
   };
 
   const handleRemoveVariant = (index: number) => {
-    const variant = fields[index];
-    if (variant.id) {
-      setVariantsToDelete((prev) => [...prev, variant.id!]);
-    }
+    const id = form.getValues('variants')[index]?.id;
+    if (id) setVariantsToDelete((prev) => [...prev, id]);
     remove(index);
   };
 
@@ -173,88 +189,108 @@ export function useProductForm({ productId, isOpen, onSuccess, onClose }: UsePro
     }
   };
 
+  const confirmBalances = () => {
+    const baseline = original.current;
+    if (!baseline) return;
+    const variants = form.getValues('variants');
+    for (const conflict of conflicts) {
+      const index = variants.findIndex((item) => item.id === conflict.id);
+      if (index >= 0 && variants[index].stock === conflict.previous) {
+        form.setValue(`variants.${index}.stock`, conflict.current);
+      }
+      baseline.set(conflict.id, conflict.current);
+    }
+    setConflicts([]);
+  };
+
   const onSubmit = async (data: ProductFormData) => {
+    if (conflicts.length) return;
     setIsSubmitting(true);
     try {
       let resolvedImageId = currentImageId;
 
       if (pendingImageFile) {
         const altText = data.name.trim() || 'imagen-producto';
-        resolvedImageId = await uploadImage(pendingImageFile, altText);
+        if (uploaded.current?.file !== pendingImageFile) {
+          uploaded.current = { file: pendingImageFile, id: await uploadImage(pendingImageFile, altText) };
+        }
+        resolvedImageId = uploaded.current.id;
       }
 
       if (isEditing && productId) {
-        const productResult = await updateProductAction({
-          id: productId,
-          name: data.name,
-          description: data.description,
-          brand: data.brandId ? parseInt(data.brandId) : undefined,
-          category: data.categoryId ? parseInt(data.categoryId) : undefined,
-          quality: data.qualityId ? parseInt(data.qualityId) : undefined,
-          image: resolvedImageId,
-        });
-
-        if (productResult?.serverError) {
-          toast.error(productResult.serverError);
-          return;
-        }
-
-        if (!productResult?.data?.success) {
-          toast.error('Error al actualizar el producto');
-          return;
-        }
-
-        if (previousImageId !== undefined && previousImageId !== resolvedImageId) {
-          await deleteMediaAction({ id: previousImageId });
-        }
-
-        for (const variantId of variantsToDelete) {
-          const deleteResult = await deleteVariantAction({ id: variantId });
-          if (deleteResult?.serverError) {
-            toast.error(`Error al eliminar variante: ${deleteResult.serverError}`);
-            return;
-          }
-        }
-
+        const baseline = original.current;
+        const initial = originalFields.current;
+        if (!baseline || !initial) throw new Error('No se pudo cargar el producto. Volvé a abrirlo.');
+        const initialVariants = new Map(initial.variants.map((item) => [item.id, item]));
+        const updates: ProductEditValues['updates'] = [];
+        const additions: ProductEditValues['additions'] = [];
         for (const variant of data.variants) {
+          const values = {
+            code: variant.code || '',
+            ...(variant.presentationId && { presentation: parseInt(variant.presentationId, 10) }),
+            minimumStock: variant.minimumStock,
+            costPrice: variant.costPrice,
+            profitMargin: variant.profitMargin,
+          };
           if (variant.id) {
-            const updateResult = await updateVariantAction({
+            const before = initialVariants.get(variant.id);
+            if (!before) throw new Error('No se encontró la variante original.');
+            updates.push({
               id: variant.id,
-              code: variant.code || '',
-              ...(variant.presentationId && {
-                presentation: parseInt(variant.presentationId),
-              }),
-              stock: variant.stock,
-              minimumStock: variant.minimumStock,
-              costPrice: variant.costPrice,
-              profitMargin: variant.profitMargin,
+              ...(before.code !== variant.code && { code: values.code }),
+              ...(before.presentationId !== variant.presentationId && { presentation: values.presentation ?? null }),
+              ...(before.minimumStock !== variant.minimumStock && { minimumStock: values.minimumStock }),
+              ...(before.costPrice !== variant.costPrice && { costPrice: values.costPrice }),
+              ...(before.profitMargin !== variant.profitMargin && { profitMargin: values.profitMargin }),
+              ...stockEdit(baseline, variant.id, variant.stock),
             });
-            if (updateResult?.serverError) {
-              toast.error(`Error al actualizar variante: ${updateResult.serverError}`);
-              return;
-            }
           } else {
-            const createResult = await createVariantAction({
-              code: variant.code || '',
-              product: productId,
-              ...(variant.presentationId && {
-                presentation: parseInt(variant.presentationId),
-              }),
-              stock: variant.stock,
-              minimumStock: variant.minimumStock,
-              costPrice: variant.costPrice,
-              profitMargin: variant.profitMargin,
-            });
-            if (createResult?.serverError) {
-              toast.error(`Error al crear variante: ${createResult.serverError}`);
-              return;
-            }
+            additions.push({ ...values, product: productId, stock: variant.stock });
           }
         }
 
+        const deletions = variantsToDelete.map((id) => {
+          const expectedStock = baseline.get(id);
+          if (expectedStock === undefined) throw new Error('No se encontró el saldo de la variante eliminada.');
+          return { id, expectedStock };
+        });
+        const result = await saveEdit({
+          product: {
+            id: productId,
+            ...(initial.name.trim() !== data.name && { name: data.name }),
+            ...(initial.description?.trim() !== data.description && { description: data.description }),
+            ...(initial.brandId !== data.brandId && { brand: data.brandId ? Number(data.brandId) : null }),
+            ...(initial.categoryId !== data.categoryId && {
+              category: data.categoryId ? Number(data.categoryId) : null,
+            }),
+            ...(initial.qualityId !== data.qualityId && { quality: data.qualityId ? Number(data.qualityId) : null }),
+            ...(previousImageId !== resolvedImageId && { image: resolvedImageId ?? null }),
+          },
+          updates,
+          additions,
+          deletions,
+        });
+        if (result?.serverError) {
+          invalidateQueries([['stockBalances']]);
+          toast.error(result.serverError);
+          const fresh = await refetch();
+          if (fresh.isSuccess && fresh.data?.success) {
+            setConflicts(findStockConflicts(baseline, updates, deletions, fresh.data.variants));
+          }
+          return;
+        }
+        if (!result?.data?.success) {
+          toast.error('No se pudo actualizar el producto. Revisá las variantes.');
+          return;
+        }
+        if (previousImageId !== undefined && previousImageId !== resolvedImageId) {
+          const deletion = await deleteMedia({ id: previousImageId }).catch(() => undefined);
+          if (deletion?.serverError || !deletion?.data?.success)
+            toast.warning('No se pudo eliminar la imagen anterior.');
+        }
         toast.success('Producto actualizado exitosamente');
       } else {
-        const productResult = await createProductAction({
+        const productResult = await createProduct({
           name: data.name,
           description: data.description,
           brand: data.brandId ? parseInt(data.brandId) : undefined,
@@ -276,7 +312,7 @@ export function useProductForm({ productId, isOpen, onSuccess, onClose }: UsePro
         const newProductId = productResult.data.product.id;
 
         for (const variant of data.variants) {
-          const createResult = await createVariantAction({
+          const createResult = await createVariant({
             code: variant.code || '',
             product: newProductId,
             ...(variant.presentationId && {
@@ -296,7 +332,7 @@ export function useProductForm({ productId, isOpen, onSuccess, onClose }: UsePro
         toast.success('Producto creado exitosamente');
       }
 
-      invalidateQueries([['products']]);
+      invalidateQueries([['products', 'detail']]);
       handleClose();
       onSuccess();
     } catch (error) {
@@ -309,8 +345,11 @@ export function useProductForm({ productId, isOpen, onSuccess, onClose }: UsePro
   return {
     form,
     isEditing,
-    isSubmitting,
-    isLoading,
+    conflicts,
+    confirmBalances,
+    isSubmitting: isSubmitting || createProductPending || savingEdit || createVariantPending || deleteMediaPending,
+    isLoading: isLoading || (isEditing && !data && getProductByIdPending),
+    loadFailed: isError && !data,
     errors: form.formState.errors,
     fields,
     handleAddVariant,

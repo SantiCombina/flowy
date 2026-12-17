@@ -1,18 +1,22 @@
 'use client';
 
+import { useQuery } from '@tanstack/react-query';
 import { DollarSign, Plus, Warehouse, X } from 'lucide-react';
+import { useAction } from 'next-safe-action/hooks';
 import { useState, useCallback, useMemo } from 'react';
 import { toast } from 'sonner';
 
 import type { PopulatedProductVariant } from '@/app/services/products';
-import { useUserOptional } from '@/components/providers/user-provider';
+import { useUser } from '@/components/providers/user-provider';
 import { Button } from '@/components/ui/button';
 import { SearchInput } from '@/components/ui/search-input';
 import { useInvalidateQueries } from '@/hooks/use-invalidate-queries';
+import { useStockBalances } from '@/hooks/use-stock-balances';
+import { calculatePrice } from '@/lib/money';
 import { queryKeys } from '@/lib/query-keys';
 import type { Brand, Category, Presentation, Quality } from '@/payload-types';
 
-import { getReferenceDataAction } from './actions';
+import { getReferenceDataAction, refreshProductCatalogAction } from './actions';
 import { BulkPriceSheet } from './modals/bulk-price-sheet';
 import { ProductModal } from './modals/product-modal-new/index';
 import { PriceListButton } from './price-list-button';
@@ -37,7 +41,7 @@ interface Props {
 }
 
 export function ProductsSection({ initialRefData, initialVariants, capabilities }: Props) {
-  const user = useUserOptional();
+  const user = useUser();
   const canCreateProduct =
     capabilities?.includes('catalog.manage') ?? (user?.role === 'owner' || user?.role === 'admin');
   const { invalidateQueries } = useInvalidateQueries();
@@ -51,14 +55,40 @@ export function ProductsSection({ initialRefData, initialVariants, capabilities 
   const [isBulkPriceOpen, setIsBulkPriceOpen] = useState(false);
   const [bulkPriceKey, setBulkPriceKey] = useState(0);
 
-  const inventoryValue = useMemo(
-    () => initialVariants.docs.reduce((sum, v) => sum + v.stock * v.costPrice, 0),
-    [initialVariants],
+  const { executeAsync: refreshCatalog, isExecuting: refreshingCatalog } = useAction(refreshProductCatalogAction);
+  const catalog = useQuery({
+    queryKey: queryKeys.products.catalog(user.ownerId ?? user.id, user.id),
+    queryFn: async () => {
+      const result = await refreshCatalog();
+      if (result?.serverError) throw new Error(result.serverError);
+      if (!result?.data?.success) throw new Error('No se pudo actualizar el catálogo.');
+      return result.data.docs;
+    },
+    initialData: initialVariants.docs,
+    staleTime: Infinity,
+    gcTime: 0,
+  });
+  const { balances, isError, refetch } = useStockBalances(
+    true,
+    user.id,
+    catalog.data.map((v) => v.id),
+    catalog.refetch,
+    catalog.data.map((v) => calculatePrice(v.costPrice, v.profitMargin ?? 0)),
+  );
+  const variants = useMemo(
+    () =>
+      catalog.data.map((variant) => {
+        const balance = balances?.get(variant.id);
+        return balance ? { ...variant, stock: balance.warehouseStock } : variant;
+      }),
+    [catalog.data, balances],
   );
 
+  const inventoryValue = useMemo(() => variants.reduce((sum, v) => sum + v.stock * v.costPrice, 0), [variants]);
+
   const selectedVariants = useMemo(
-    () => initialVariants.docs.filter((v) => selectedKeys.has(`${v.id}-${v.product.id}`)),
-    [initialVariants, selectedKeys],
+    () => variants.filter((v) => selectedKeys.has(`${v.id}-${v.product.id}`)),
+    [variants, selectedKeys],
   );
 
   const handleRefreshEntities = useCallback(() => {
@@ -90,7 +120,7 @@ export function ProductsSection({ initialRefData, initialVariants, capabilities 
   };
 
   const handleSuccess = useCallback(() => {
-    invalidateQueries([queryKeys.products.list('', 1)]);
+    invalidateQueries([['products', 'catalog'], ['stockBalances'], ['saleOptions']]);
   }, [invalidateQueries]);
 
   const handleCloseModal = () => {
@@ -100,7 +130,7 @@ export function ProductsSection({ initialRefData, initialVariants, capabilities 
 
   const handleBulkPriceSuccess = useCallback(() => {
     setSelectedKeys(new Set());
-    invalidateQueries([queryKeys.products.list('', 1)]);
+    invalidateQueries([['products', 'catalog'], ['stockBalances'], ['saleOptions']]);
   }, [invalidateQueries]);
 
   return (
@@ -114,7 +144,7 @@ export function ProductsSection({ initialRefData, initialVariants, capabilities 
             onChange={setSearchQuery}
             name="products-search"
           />
-          {canCreateProduct && initialVariants.docs.length > 0 && (
+          {canCreateProduct && variants.length > 0 && (
             <div
               className="order-3 flex h-9 w-full items-center justify-center gap-2 rounded-full bg-white px-4 shadow-sm sm:order-none sm:w-auto"
               title="Valor del inventario"
@@ -132,8 +162,24 @@ export function ProductsSection({ initialRefData, initialVariants, capabilities 
           )}
         </div>
 
+        {(isError || catalog.isError) && (
+          <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+            El stock puede estar desactualizado.
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={refreshingCatalog}
+              onClick={() => {
+                void refetch();
+                void catalog.refetch();
+              }}
+            >
+              Reintentar
+            </Button>
+          </div>
+        )}
         <ProductsTable
-          variants={initialVariants.docs}
+          variants={variants}
           searchQuery={searchQuery}
           onEdit={canCreateProduct ? handleOpenEditModal : undefined}
           showActions={canCreateProduct}

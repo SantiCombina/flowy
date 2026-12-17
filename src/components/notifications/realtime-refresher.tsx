@@ -11,12 +11,14 @@ interface RealtimeRefresherProps {
 }
 
 const EVENT_TO_KEYS: Record<string, string[][]> = {
-  sale_created: [['sales'], ['products', 'demand'], ['dashboard']],
+  sale_created: [['stockBalances'], ['sales'], ['products', 'demand'], ['dashboard']],
   payment_registered: [['sales'], ['products', 'demand'], ['dashboard']],
-  stock_dispatched: [['products'], ['sales']],
-  stock_returned: [['products']],
-  stock_low: [['products']],
-  stock_adjusted: [['products']],
+  sale_edited: [['stockBalances'], ['sales']],
+  sale_deleted: [['stockBalances'], ['sales']],
+  stock_dispatched: [['stockBalances'], ['products'], ['sales']],
+  stock_returned: [['stockBalances'], ['products']],
+  stock_low: [['stockBalances']],
+  stock_adjusted: [['stockBalances']],
   budget_created: [['budgets']],
 };
 
@@ -36,10 +38,14 @@ export function RealtimeRefresher({ channel, events }: RealtimeRefresherProps) {
     const handlers = new Map<string, () => void>();
 
     for (const event of eventList) {
-      const handler = () => {
+      const handler = (payload?: { metadata?: { refreshCatalog?: boolean } }) => {
         const keys = EVENT_TO_KEYS[event];
         if (!keys) return;
 
+        if (payload?.metadata?.refreshCatalog) {
+          pendingKeysRef.current.add(JSON.stringify(['products', 'catalog']));
+          pendingKeysRef.current.add(JSON.stringify(['saleOptions']));
+        }
         for (const key of keys) {
           pendingKeysRef.current.add(JSON.stringify(key));
         }
@@ -55,7 +61,7 @@ export function RealtimeRefresher({ channel, events }: RealtimeRefresherProps) {
             });
           }
           pendingKeysRef.current.clear();
-        }, 2000);
+        }, 300);
       };
       handlers.set(event, handler);
       subscription.bind(event, handler);

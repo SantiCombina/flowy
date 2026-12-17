@@ -4,6 +4,7 @@ import { createContext, useContext } from 'react';
 
 interface UserContextValue {
   id: number;
+  ownerId?: number;
   name: string;
   email: string;
   role: 'admin' | 'owner' | 'seller';

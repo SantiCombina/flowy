@@ -107,6 +107,7 @@ function ProductsTableComponent({
     }
 
     if (result?.data?.success) {
+      invalidateQueries([['products', 'catalog'], ['stockBalances'], ['saleOptions']]);
       toast.warning('Producto eliminado');
     }
   };
@@ -357,7 +358,8 @@ function ProductsTableComponent({
         isOpen={variantForMovement !== null}
         onClose={() => setVariantForMovement(null)}
         variant={variantForMovement}
-        onSuccess={() => invalidateQueries([queryKeys.products.list('', 1)])}
+        latestVariant={variants.find((variant) => variant.id === variantForMovement?.id)}
+        onConfirmBalance={setVariantForMovement}
       />
 
       <ProductDemandSheet variant={variantForDemand} onClose={() => setVariantForDemand(null)} />

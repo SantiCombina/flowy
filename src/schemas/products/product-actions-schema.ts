@@ -225,54 +225,67 @@ export const createVariantActionSchema = z.object({
 
 export type CreateVariantActionValues = z.infer<typeof createVariantActionSchema>;
 
-export const updateVariantActionSchema = z.object({
-  id: z.number({
-    required_error: 'El ID es requerido.',
-    invalid_type_error: 'El ID debe ser un número.',
-  }),
-  code: z
-    .string({
-      invalid_type_error: 'El código debe ser una cadena de texto.',
-    })
-    .optional(),
-  presentation: z
-    .number({
-      invalid_type_error: 'La presentación debe ser un número.',
-    })
-    .optional(),
-  stock: z
-    .number({
-      invalid_type_error: 'El stock debe ser un número.',
-    })
-    .min(0, {
-      message: 'El stock no puede ser negativo.',
-    })
-    .optional(),
-  minimumStock: z
-    .number({
-      invalid_type_error: 'El stock mínimo debe ser un número.',
-    })
-    .min(0, {
-      message: 'El stock mínimo no puede ser negativo.',
-    })
-    .optional(),
-  costPrice: z
-    .number({
-      invalid_type_error: 'El precio de costo debe ser un número.',
-    })
-    .min(0, {
-      message: 'El precio de costo no puede ser negativo.',
-    })
-    .optional(),
-  profitMargin: z
-    .number({
-      invalid_type_error: 'El margen debe ser un número.',
-    })
-    .min(0, {
-      message: 'El margen no puede ser negativo.',
-    })
-    .optional(),
-});
+export const updateVariantActionSchema = z
+  .object({
+    expectedStock: z
+      .number({
+        required_error: 'El stock original es requerido.',
+        invalid_type_error: 'El stock original debe ser un número.',
+      })
+      .finite()
+      .optional(),
+    id: z.number({
+      required_error: 'El ID es requerido.',
+      invalid_type_error: 'El ID debe ser un número.',
+    }),
+    code: z
+      .string({
+        invalid_type_error: 'El código debe ser una cadena de texto.',
+      })
+      .optional(),
+    presentation: z
+      .number({
+        invalid_type_error: 'La presentación debe ser un número.',
+      })
+      .nullable()
+      .optional(),
+    stock: z
+      .number({
+        invalid_type_error: 'El stock debe ser un número.',
+      })
+      .min(0, {
+        message: 'El stock no puede ser negativo.',
+      })
+      .optional(),
+    minimumStock: z
+      .number({
+        invalid_type_error: 'El stock mínimo debe ser un número.',
+      })
+      .min(0, {
+        message: 'El stock mínimo no puede ser negativo.',
+      })
+      .optional(),
+    costPrice: z
+      .number({
+        invalid_type_error: 'El precio de costo debe ser un número.',
+      })
+      .min(0, {
+        message: 'El precio de costo no puede ser negativo.',
+      })
+      .optional(),
+    profitMargin: z
+      .number({
+        invalid_type_error: 'El margen debe ser un número.',
+      })
+      .min(0, {
+        message: 'El margen no puede ser negativo.',
+      })
+      .optional(),
+  })
+  .refine((data) => (data.stock === undefined) === (data.expectedStock === undefined), {
+    path: ['expectedStock'],
+    message: 'Para modificar el stock se requiere el saldo original.',
+  });
 
 export type UpdateVariantActionValues = z.infer<typeof updateVariantActionSchema>;
 

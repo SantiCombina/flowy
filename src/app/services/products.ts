@@ -5,6 +5,8 @@ import { cacheTags } from '@/lib/cache-tags';
 import { acquireTenantLock, type LockContext, type LockDependencies } from '@/lib/entitlements/locks';
 import { countProducts, snapshotQuotas, type CountContext, type CountDependencies } from '@/lib/entitlements/quotas';
 import { resolveId } from '@/lib/payload-utils';
+import { publishStockRefresh } from '@/lib/publish-stock-refresh';
+import { assertExpectedStock, lockProductForEdit, lockStockForUpdate } from '@/lib/stock-locks';
 import type {
   Brand,
   Category,
@@ -15,8 +17,11 @@ import type {
   TenantEntitlementSnapshot,
   User,
 } from '@/payload-types';
+import type { ProductEditValues } from '@/schemas/products/product-edit-schema';
 
-export { createVariantWithQuota } from './variants';
+import { createVariantWithQuota } from './variants';
+
+export { createVariantWithQuota };
 
 async function getPayloadClient() {
   const payload = await import('@/lib/payload');
@@ -249,8 +254,9 @@ export type CreateVariantData = Omit<ProductVariant, 'id' | 'createdAt' | 'updat
 
 export interface UpdateVariantData {
   code?: string;
-  presentation?: number;
+  presentation?: number | null;
   stock?: number;
+  expectedStock?: number;
   minimumStock?: number;
   costPrice?: number;
   profitMargin?: number;
@@ -303,6 +309,55 @@ export async function createVariant(data: CreateVariantData, ownerId: number): P
   return variant;
 }
 
+async function writeLockedVariant(
+  payload: Awaited<ReturnType<typeof getPayloadClient>>,
+  existing: ProductVariant,
+  data: UpdateVariantData,
+  ownerId: number,
+  transactionID: string | number,
+): Promise<ProductVariant> {
+  const id = existing.id;
+  const { expectedStock, stock, code, presentation, minimumStock, costPrice, profitMargin } = data;
+  if (stock !== undefined) assertExpectedStock(expectedStock, existing.stock);
+  const fields = {
+    ...(stock !== undefined && { stock }),
+    ...(code !== undefined && { code }),
+    ...(presentation !== undefined && { presentation }),
+    ...(minimumStock !== undefined && { minimumStock }),
+    ...(costPrice !== undefined && { costPrice }),
+    ...(profitMargin !== undefined && { profitMargin }),
+  };
+  if (!Object.keys(fields).length) return existing;
+
+  const variant = await payload.update({
+    collection: 'product-variants',
+    id,
+    data: fields,
+    overrideAccess: true,
+    req: { transactionID },
+  });
+
+  if (variant.stock !== existing.stock) {
+    await payload.create({
+      collection: 'stock-movements',
+      data: {
+        variant: id,
+        type: 'adjustment',
+        quantity: variant.stock - existing.stock,
+        previousStock: existing.stock,
+        newStock: variant.stock,
+        reason: 'Edición de producto',
+        owner: ownerId,
+        createdBy: ownerId,
+      },
+      overrideAccess: true,
+      req: { transactionID },
+    });
+  }
+
+  return variant;
+}
+
 export async function updateVariant(id: number, data: UpdateVariantData, ownerId: number): Promise<ProductVariant> {
   const payload = await getPayloadClient();
   const transactionID = await payload.db.beginTransaction();
@@ -314,6 +369,7 @@ export async function updateVariant(id: number, data: UpdateVariantData, ownerId
   let stockChanged = false;
 
   try {
+    await lockStockForUpdate(payload.db.sessions, transactionID, ownerId, [id]);
     const existing = await payload.findByID({
       collection: 'product-variants',
       id,
@@ -325,48 +381,145 @@ export async function updateVariant(id: number, data: UpdateVariantData, ownerId
       throw new Error('Variante no encontrada');
     }
 
-    variant = await payload.update({
-      collection: 'product-variants',
-      id,
-      data,
-      overrideAccess: true,
-      req: { transactionID },
-    });
-
+    variant = await writeLockedVariant(payload, existing, data, ownerId, transactionID);
     stockChanged = variant.stock !== existing.stock;
-    if (stockChanged) {
-      await payload.create({
-        collection: 'stock-movements',
-        data: {
-          variant: id,
-          type: 'adjustment',
-          quantity: variant.stock - existing.stock,
-          previousStock: existing.stock,
-          newStock: variant.stock,
-          reason: 'Edición de producto',
-          owner: ownerId,
-          createdBy: ownerId,
-        },
-        overrideAccess: true,
-        req: { transactionID },
-      });
-    }
-
     await payload.db.commitTransaction(transactionID);
   } catch (error) {
     await payload.db.rollbackTransaction(transactionID);
     throw error;
   }
 
-  const variantOwnerId = resolveId(variant.owner) ?? 0;
-  try {
-    revalidateTag(cacheTags.products(variantOwnerId));
-    revalidateTag(cacheTags.saleOptions(variantOwnerId));
-    if (stockChanged) {
-      revalidateTag(cacheTags.history(variantOwnerId));
-    }
-  } catch {}
+  if (stockChanged) {
+    await publishStockRefresh(ownerId, true);
+  } else {
+    try {
+      revalidateTag(cacheTags.products(ownerId));
+      revalidateTag(cacheTags.saleOptions(ownerId));
+    } catch {}
+  }
   return variant;
+}
+
+async function checkEditReferences(
+  payload: Awaited<ReturnType<typeof getPayloadClient>>,
+  ownerId: number,
+  input: ProductEditValues,
+  transactionID: string | number,
+) {
+  const { brand, category, quality, image } = input.product;
+  const presentations = [...input.updates, ...input.additions].map((item) => item.presentation);
+  const references: {
+    collection: 'brands' | 'categories' | 'qualities' | 'media' | 'presentations';
+    ids: (number | null | undefined)[];
+  }[] = [
+    { collection: 'brands', ids: [brand] },
+    { collection: 'categories', ids: [category] },
+    { collection: 'qualities', ids: [quality] },
+    { collection: 'media', ids: [image] },
+    { collection: 'presentations', ids: presentations },
+  ];
+  for (const { collection, ids } of references) {
+    const selected = [...new Set(ids.filter((id): id is number => typeof id === 'number'))];
+    if (!selected.length) continue;
+    const tenantField = collection === 'media' ? 'tenant' : 'owner';
+    const result = await payload.find({
+      collection,
+      where: { and: [{ [tenantField]: { equals: ownerId } }, { id: { in: selected } }] },
+      depth: 0,
+      limit: 1,
+      overrideAccess: true,
+      req: { transactionID },
+    });
+    if (result.totalDocs !== selected.length) throw new Error('La selección no pertenece a este negocio.');
+  }
+}
+
+export async function saveProductEdit(ownerId: number, input: ProductEditValues): Promise<Product> {
+  const payload = await getPayloadClient();
+  const { product, updates, additions, deletions } = input;
+  const variantIds = [...updates, ...deletions].map((variant) => variant.id);
+  if (new Set(variantIds).size !== variantIds.length || additions.some((item) => item.product !== product.id)) {
+    throw new Error('Las variantes no corresponden al producto');
+  }
+
+  const dependencies = await defaultProductQuotaDependencies(ownerId, payload);
+  const { transactionID } = dependencies;
+  const req = { transactionID };
+  let saved: Product;
+  try {
+    await lockProductForEdit(payload.db.sessions, transactionID, ownerId, product.id, additions.length > 0);
+    await lockStockForUpdate(payload.db.sessions, transactionID, ownerId, variantIds);
+    await checkEditReferences(payload, ownerId, input, transactionID);
+    const variants = new Map<number, ProductVariant>();
+    if (variantIds.length) {
+      const { docs } = await payload.find({
+        collection: 'product-variants',
+        where: {
+          and: [{ owner: { equals: ownerId } }, { product: { equals: product.id } }, { id: { in: variantIds } }],
+        },
+        limit: variantIds.length,
+        depth: 0,
+        overrideAccess: true,
+        req,
+      });
+      for (const variant of docs) variants.set(variant.id, variant);
+    }
+
+    const linkedCollections: Array<'sales' | 'mobile-seller-inventory' | 'stock-movements' | 'budgets'> = [
+      'sales',
+      'mobile-seller-inventory',
+      'stock-movements',
+      'budgets',
+    ];
+    for (const item of deletions) {
+      const variant = variants.get(item.id);
+      if (!variant) throw new Error('Variante no encontrada');
+      assertExpectedStock(item.expectedStock, variant.stock);
+      for (const collection of linkedCollections) {
+        const field = collection === 'budgets' || collection === 'sales' ? 'items.variant' : 'variant';
+        const linked = await payload.find({
+          collection,
+          where: { [field]: { equals: item.id } },
+          limit: 1,
+          depth: 0,
+          overrideAccess: true,
+          req,
+        });
+        if (linked.totalDocs)
+          throw new Error('La variante tiene ventas, inventario, movimientos o presupuestos asociados.');
+      }
+      await payload.delete({ collection: 'product-variants', id: item.id, overrideAccess: true, req });
+    }
+    for (const { id, ...fields } of updates) {
+      const variant = variants.get(id);
+      if (!variant) throw new Error('Variante no encontrada');
+      await writeLockedVariant(payload, variant, fields, ownerId, transactionID);
+    }
+    for (const addition of additions) {
+      await createVariantWithQuota({ ...addition, code: addition.code ?? '' }, ownerId, {
+        ...dependencies,
+        createVariant: (args) => payload.create(args),
+      });
+    }
+    const { name, description, brand, category, quality, image } = product;
+    const data = {
+      ...(name !== undefined && { name }),
+      ...(description !== undefined && { description }),
+      ...(brand !== undefined && { brand }),
+      ...(category !== undefined && { category }),
+      ...(quality !== undefined && { quality }),
+      ...(image !== undefined && { image }),
+    };
+    saved = Object.keys(data).length
+      ? await payload.update({ collection: 'products', id: product.id, data, overrideAccess: true, req })
+      : await payload.findByID({ collection: 'products', id: product.id, overrideAccess: true, req });
+    await dependencies.commit();
+  } catch (error) {
+    await dependencies.rollback();
+    throw error;
+  }
+  await publishStockRefresh(ownerId, true);
+  return saved;
 }
 
 export async function deleteVariant(id: number, ownerId: number): Promise<void> {
@@ -563,12 +716,14 @@ export async function getVariantsWithProducts(
     page?: number;
     sort?: string;
   },
+  forceRefresh = false,
 ): Promise<{
   docs: PopulatedProductVariant[];
   totalDocs: number;
   totalPages: number;
   page: number;
 }> {
+  if (forceRefresh) return _getVariantsWithProducts(ownerId, filters, options);
   return unstable_cache(
     async () => _getVariantsWithProducts(ownerId, filters, options),
     ['variants-with-products', String(ownerId), JSON.stringify(filters), JSON.stringify(options)],
@@ -605,7 +760,7 @@ export async function createProductWithQuota(
     return runCreateProductWithQuota(data, ownerId, dependencies);
   }
 
-  const deps = await defaultProductQuotaDependencies(ownerId);
+  const deps = await defaultProductQuotaDependencies(ownerId, await getPayloadClient());
   try {
     const product = await runCreateProductWithQuota(data, ownerId, deps);
     await deps.commit();
@@ -689,15 +844,16 @@ async function resolveTenantSnapshot(
   return result.docs[0] ?? null;
 }
 
-async function defaultProductQuotaDependencies(ownerId: number): Promise<ProductQuotaDependencies> {
-  const payload = await getPayloadClient();
+async function defaultProductQuotaDependencies(
+  ownerId: number,
+  payload: Awaited<ReturnType<typeof getPayloadClient>>,
+): Promise<ProductQuotaDependencies> {
+  const { defaultLockDependencies } = await import('@/lib/entitlements/locks');
+  const lock = await defaultLockDependencies();
   const transactionID = await payload.db.beginTransaction();
   if (!transactionID) {
     throw new Error('No se pudo iniciar la transacción de base de datos');
   }
-
-  const { defaultLockDependencies } = await import('@/lib/entitlements/locks');
-  const lock = await defaultLockDependencies();
 
   return {
     transactionID,

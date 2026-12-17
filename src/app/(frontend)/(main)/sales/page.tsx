@@ -39,7 +39,19 @@ async function SalesDataFetcher() {
 
   return (
     <>
-      <RealtimeRefresher channel={channel} events={['sale_created', 'payment_registered']} />
+      <RealtimeRefresher
+        channel={channel}
+        events={[
+          'stock_adjusted',
+          'stock_low',
+          'stock_dispatched',
+          'stock_returned',
+          'sale_created',
+          'sale_edited',
+          'sale_deleted',
+          'payment_registered',
+        ]}
+      />
       <SalesSection
         sales={sales}
         zones={zones}

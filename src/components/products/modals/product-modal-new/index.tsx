@@ -41,8 +41,11 @@ export function ProductModal({
   const {
     form,
     isEditing,
+    conflicts,
+    confirmBalances,
     isSubmitting,
     isLoading,
+    loadFailed,
     fields,
     handleAddVariant,
     handleRemoveVariant,
@@ -84,7 +87,11 @@ export function ProductModal({
           <ResponsiveModalTitle>{isEditing ? 'Editar producto' : 'Nuevo producto'}</ResponsiveModalTitle>
         </ResponsiveModalHeader>
 
-        {isLoading ? (
+        {loadFailed ? (
+          <p role="alert" className="p-4">
+            No se pudo cargar el producto. Volvé a abrirlo.
+          </p>
+        ) : isLoading ? (
           <ProductFormSkeleton />
         ) : (
           <Form {...form}>
@@ -115,11 +122,25 @@ export function ProductModal({
                 />
               </ResponsiveModalBody>
 
+              {conflicts.length > 0 && (
+                <div role="alert" className="space-y-2 px-4 text-sm">
+                  <p>El stock cambió. Revisá los saldos antes de guardar.</p>
+                  {conflicts.map((item) => (
+                    <p key={item.id}>
+                      {item.label}
+                      {item.removing ? ' (a eliminar)' : ''} pasó de {item.previous} a {item.current} unidades.
+                    </p>
+                  ))}
+                  <Button type="button" variant="outline" disabled={isSubmitting} onClick={confirmBalances}>
+                    Usar los saldos actuales como referencia
+                  </Button>
+                </div>
+              )}
               <ResponsiveModalFooter>
                 <Button type="button" variant="outline" onClick={handleClose} disabled={isSubmitting}>
                   Cancelar
                 </Button>
-                <Button type="submit" disabled={isSubmitting}>
+                <Button type="submit" disabled={isSubmitting || conflicts.length > 0}>
                   {isSubmitting ? (
                     <span className="flex items-center gap-2">
                       Guardando

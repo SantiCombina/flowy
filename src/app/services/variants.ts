@@ -27,7 +27,12 @@ export interface VariantQuotaDependencies {
   countContext: CountContext;
   findUserById(args: unknown): Promise<User>;
   findSnapshot(args: unknown): Promise<{ docs: TenantEntitlementSnapshot[] }>;
-  createVariant(args: unknown): Promise<ProductVariant>;
+  createVariant(args: {
+    collection: 'product-variants';
+    data: CreateVariantData & { owner: number };
+    overrideAccess: true;
+    req: { transactionID: string | number };
+  }): Promise<ProductVariant>;
   emitMutation(args: {
     collection: 'entitlement-outbox';
     data: Record<string, unknown>;
@@ -195,7 +200,7 @@ async function defaultVariantQuotaDependencies(ownerId: number): Promise<Variant
       payload.find(args as never) as unknown as Promise<{
         docs: TenantEntitlementSnapshot[];
       }>,
-    createVariant: async (args) => payload.create(args as never) as unknown as Promise<ProductVariant>,
+    createVariant: (args) => payload.create(args),
     emitMutation: async (args) => payload.create(args as never) as unknown,
     commit: async () => {
       await payload.db.commitTransaction(transactionID);

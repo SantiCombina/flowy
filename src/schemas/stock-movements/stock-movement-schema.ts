@@ -2,6 +2,13 @@ import { z } from 'zod';
 
 export const registerStockMovementSchema = z
   .object({
+    expectedStock: z
+      .number({
+        required_error: 'El stock original es requerido.',
+        invalid_type_error: 'El stock original debe ser un número.',
+      })
+      .finite()
+      .optional(),
     variantId: z
       .number({
         required_error: 'El ID de la variante es requerido.',
@@ -24,11 +31,21 @@ export const registerStockMovementSchema = z
       }),
     reason: z
       .string({
+        required_error: 'El motivo es requerido.',
         invalid_type_error: 'La razón debe ser una cadena de texto.',
       })
+      .trim()
+      .max(500, 'El motivo no puede superar los 500 caracteres.')
       .optional(),
   })
   .superRefine((data, ctx) => {
+    if (data.type === 'adjustment' && data.expectedStock === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['expectedStock'],
+        message: 'Para ajustar el stock se requiere el saldo original.',
+      });
+    }
     if (data.type !== 'adjustment' && data.quantity === 0) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

@@ -5,6 +5,7 @@ import { z } from 'zod';
 
 import {
   getProducts,
+  saveProductEdit,
   getProductById,
   createProductWithQuota,
   updateProduct,
@@ -38,6 +39,7 @@ import {
   deleteVariantActionSchema,
   createEntitySchema,
 } from '@/schemas/products/product-actions-schema';
+import { productEditSchema } from '@/schemas/products/product-edit-schema';
 
 export const getProductsAction = actionClient
   .schema(
@@ -191,6 +193,15 @@ export const createProductAction = actionClient.schema(createProductActionSchema
     success: true,
     product,
   };
+});
+
+export const saveProductEditAction = actionClient.schema(productEditSchema).action(async ({ parsedInput }) => {
+  const user = await getCurrentUser();
+  if (!user || user.role !== 'owner') throw new Error('No autorizado');
+  await assertUserCapability(user, 'catalog.manage');
+  const product = await saveProductEdit(user.id, parsedInput);
+  revalidatePath('/products');
+  return { success: true, product };
 });
 
 export const updateProductAction = actionClient.schema(updateProductActionSchema).action(async ({ parsedInput }) => {
@@ -399,7 +410,10 @@ export const updateVariantAction = actionClient.schema(updateVariantActionSchema
   const variantData: UpdateVariantData = {
     code: data.code,
     presentation: data.presentation,
-    stock: data.stock,
+    ...(data.stock !== undefined && {
+      stock: data.stock,
+      expectedStock: data.expectedStock,
+    }),
     minimumStock: data.minimumStock,
     costPrice: data.costPrice,
     profitMargin: data.profitMargin,
@@ -454,3 +468,13 @@ export const bulkUpdateVariantPricesAction = actionClient
       updated: parsedInput.updates.length,
     };
   });
+
+export const refreshProductCatalogAction = actionClient.action(async () => {
+  const user = await getCurrentUser();
+  if (!user || (user.role !== 'owner' && user.role !== 'seller')) throw new Error('No autorizado');
+  const ownerId = user.role === 'owner' ? user.id : resolveId(user.owner);
+  if (!ownerId) throw new Error('No autorizado');
+  await assertAnyUserCapability(user, ['catalog.manage', 'warehouse.stock']);
+  const { docs } = await getVariantsWithProducts(ownerId, {}, { limit: 1000, page: 1, sort: 'product' }, true);
+  return { success: true, docs };
+});

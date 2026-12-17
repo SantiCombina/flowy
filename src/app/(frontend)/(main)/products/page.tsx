@@ -69,7 +69,18 @@ async function ProductsPageInner({ guardedUser }: { guardedUser: Awaited<ReturnT
 
   return (
     <>
-      <RealtimeRefresher channel={channel} events={['stock_adjusted', 'stock_low', 'sale_created']} />
+      <RealtimeRefresher
+        channel={channel}
+        events={[
+          'stock_adjusted',
+          'stock_low',
+          'stock_dispatched',
+          'stock_returned',
+          'sale_created',
+          'sale_edited',
+          'sale_deleted',
+        ]}
+      />
       <ProductsContent
         ownerId={ownerId}
         canManageProducts={canManageProducts}

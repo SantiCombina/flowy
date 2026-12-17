@@ -91,7 +91,10 @@ export function NotificationBell() {
     const channel = role === 'seller' ? `private-seller-${userId}` : `private-owner-${userId}`;
     const pusher = getPusherClient();
     const subscription = pusher.subscribe(channel);
-    const handleEvent = () => invalidateQueries([queryKeys.notifications.list()]);
+    const handleEvent = (payload?: { title?: string; metadata?: { refreshCatalog?: boolean } }) => {
+      if (!payload?.title && payload?.metadata?.refreshCatalog !== undefined) return;
+      invalidateQueries([queryKeys.notifications.list()]);
+    };
     for (const event of NOTIFICATION_EVENTS) {
       subscription.bind(event, handleEvent);
     }

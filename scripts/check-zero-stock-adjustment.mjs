@@ -17,7 +17,7 @@ runInNewContext(compile('src/schemas/stock-movements/stock-movement-schema.ts'),
 const schema = schemaExports.registerStockMovementSchema;
 const modalSource = compile('src/components/products/modals/stock-movement-modal.tsx');
 
-function renderModal(type, quantity) {
+function renderModal(type, quantity, props = {}) {
   const exported = {};
   const states = [type, quantity, ''];
   const submissions = [];
@@ -42,7 +42,7 @@ function renderModal(type, quantity) {
       return new Proxy({}, { get: (_, key) => key });
     },
   });
-  const tree = exported.StockMovementModal({ isOpen: true, onClose() {}, variant: { id: 204, stock: 85 } });
+  const tree = exported.StockMovementModal({ isOpen: true, onClose() {}, variant: { id: 204, stock: 85 }, ...props });
   const nodes = [];
   function visit(node) {
     if (!node || typeof node !== 'object') return;
@@ -59,7 +59,7 @@ for (const [type, quantity, expected] of [
   ['entry', 0, false], ['entry', 2, true], ['exit', 0, false], ['exit', 2, true],
 ]) {
   test(`server validation: ${type} ${quantity} accepted=${expected}`, () => {
-    assert.equal(schema.safeParse({ variantId: 204, type, quantity }).success, expected);
+    assert.equal(schema.safeParse({ variantId: 204, type, quantity, expectedStock: type === 'adjustment' ? 85 : undefined }).success, expected);
   });
 }
 
@@ -78,9 +78,30 @@ for (const [type, quantity, expected] of [
       assert.equal(submissions[0].type, type);
       assert.equal(submissions[0].quantity, Number(quantity));
       assert.equal(submissions[0].variantId, 204);
+      assert.equal(submissions[0].expectedStock, type === 'adjustment' ? 85 : undefined);
       assert.ok(nodes.some((node) => JSON.stringify(node.props?.children) === JSON.stringify([
         'Nuevo stock: ', type === 'adjustment' ? Number(quantity) : type === 'entry' ? 85 + Number(quantity) : 85 - Number(quantity), ' unidades', false,
       ])));
     }
   });
 }
+
+test('adjustment requires the previously displayed stock', () => {
+  assert.equal(schema.safeParse({ variantId: 204, type: 'adjustment', quantity: 0 }).success, false);
+});
+
+test('an absolute adjustment requires explicit confirmation before reusing a newer balance', async () => {
+  const latestVariant = { id: 204, stock: 0 };
+  let confirmed;
+  const stale = renderModal('adjustment', '12', { latestVariant, onConfirmBalance: (variant) => { confirmed = variant; } });
+  assert.equal(stale.nodes.find(node => node.props?.type === 'submit').props.disabled, true);
+  await stale.nodes.find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  assert.equal(stale.submissions.length, 0);
+  assert.equal(confirmed, undefined);
+  stale.nodes.find(node => node.props?.type === 'button' && node.props?.children?.includes?.('Usar ')).props.onClick();
+  assert.equal(confirmed, latestVariant);
+  const retry = renderModal('adjustment', '12', { variant: confirmed, latestVariant });
+  await retry.nodes.find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  assert.equal(retry.submissions[0].expectedStock, 0);
+  assert.equal(retry.submissions[0].quantity, 12);
+});

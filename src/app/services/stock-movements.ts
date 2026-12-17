@@ -1,12 +1,15 @@
 'use server';
 
 import { endOfDay, startOfDay } from 'date-fns';
-import { revalidateTag, unstable_cache } from 'next/cache';
+import { unstable_cache } from 'next/cache';
 import type { Where } from 'payload';
 
 import { cacheTags } from '@/lib/cache-tags';
 import { notifyEvent } from '@/lib/notify';
 import { getPayloadClient } from '@/lib/payload';
+import { resolveId } from '@/lib/payload-utils';
+import { publishStockRefresh } from '@/lib/publish-stock-refresh';
+import { assertExpectedStock, lockStockForUpdate } from '@/lib/stock-locks';
 import type { Product, ProductVariant, StockMovement, User } from '@/payload-types';
 
 export type MovementType =
@@ -53,6 +56,7 @@ interface RegisterStockMovementParams {
   type: 'entry' | 'exit' | 'adjustment';
   quantity: number;
   reason?: string;
+  expectedStock?: number;
   createdById: number;
   ownerId: number;
 }
@@ -63,61 +67,80 @@ export async function registerStockMovement(
   const { variantId, type, quantity, reason, createdById, ownerId } = params;
   const payload = await getPayloadClient();
 
-  const variant = await payload.findByID({
-    collection: 'product-variants',
-    id: variantId,
-    depth: 1,
-    overrideAccess: true,
-  });
+  const transactionID = await payload.db.beginTransaction();
+  if (!transactionID) throw new Error('No se pudo iniciar la transacción de base de datos');
 
-  if (!variant) {
-    throw new Error('Variante no encontrada');
-  }
-
-  const previousStock = variant.stock;
-
+  let variant: ProductVariant;
+  let movement: StockMovement;
   let newStock: number;
-  switch (type) {
-    case 'entry':
-      newStock = previousStock + quantity;
-      break;
-    case 'exit':
-      newStock = previousStock - quantity;
-      break;
-    case 'adjustment':
-      newStock = quantity;
-      break;
-    default:
-      throw new Error('Tipo de movimiento inválido');
+  try {
+    await lockStockForUpdate(payload.db.sessions, transactionID, ownerId, [variantId]);
+    variant = await payload.findByID({
+      collection: 'product-variants',
+      id: variantId,
+      depth: 1,
+      overrideAccess: true,
+      req: { transactionID },
+    });
+
+    if (!variant || resolveId(variant.owner) !== ownerId) {
+      throw new Error('Variante no encontrada');
+    }
+
+    const previousStock = variant.stock;
+
+    switch (type) {
+      case 'entry':
+        newStock = previousStock + quantity;
+        break;
+      case 'exit':
+        newStock = previousStock - quantity;
+        break;
+      case 'adjustment':
+        assertExpectedStock(params.expectedStock, previousStock);
+        newStock = quantity;
+        break;
+      default:
+        throw new Error('Tipo de movimiento inválido');
+    }
+
+    if (newStock < 0) {
+      throw new Error('El stock no puede ser negativo');
+    }
+
+    movement = await payload.create({
+      collection: 'stock-movements',
+      data: {
+        variant: variantId,
+        type,
+        quantity: type === 'adjustment' ? quantity - previousStock : quantity,
+        previousStock,
+        newStock,
+        reason: reason || '',
+        owner: ownerId,
+        createdBy: createdById,
+      },
+      overrideAccess: true,
+      req: { transactionID },
+    });
+
+    await payload.update({
+      collection: 'product-variants',
+      id: variantId,
+      data: {
+        stock: newStock,
+      },
+      overrideAccess: true,
+      req: { transactionID },
+    });
+
+    await payload.db.commitTransaction(transactionID);
+  } catch (error) {
+    await payload.db.rollbackTransaction(transactionID);
+    throw error;
   }
 
-  if (newStock < 0) {
-    throw new Error('El stock no puede ser negativo');
-  }
-
-  const movement = await payload.create({
-    collection: 'stock-movements',
-    data: {
-      variant: variantId,
-      type,
-      quantity: type === 'adjustment' ? quantity - previousStock : quantity,
-      previousStock,
-      newStock,
-      reason: reason || '',
-      owner: ownerId,
-      createdBy: createdById,
-    },
-    overrideAccess: true,
-  });
-
-  await payload.update({
-    collection: 'product-variants',
-    id: variantId,
-    data: {
-      stock: newStock,
-    },
-    overrideAccess: true,
-  });
+  await publishStockRefresh(ownerId);
 
   const productName = typeof variant.product === 'object' ? variant.product.name : `Variante ${variantId}`;
 
@@ -146,10 +169,6 @@ export async function registerStockMovement(
       metadata: { variantId, newStock, minimumStock: variant.minimumStock },
     });
   }
-
-  revalidateTag(cacheTags.history(ownerId));
-  revalidateTag(cacheTags.products(ownerId));
-  revalidateTag(cacheTags.saleOptions(ownerId));
 
   return {
     success: true,

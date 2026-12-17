@@ -10,13 +10,7 @@ export function planSaleStockRefresh(
   const previousIds = new Set(previousVariants.map((variant) => variant.variantId));
   const variants = previousVariants.map((variant) => {
     const fresh = freshById.get(variant.variantId);
-    return fresh
-      ? {
-          ...variant,
-          warehouseStock: fresh.warehouseStock,
-          personalStock: fresh.personalStock,
-        }
-      : variant;
+    return fresh ?? { ...variant, warehouseStock: 0, personalStock: 0 };
   });
   variants.push(...freshVariants.filter((variant) => !previousIds.has(variant.variantId)));
 

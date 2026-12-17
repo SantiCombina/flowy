@@ -12,3 +12,15 @@ export const saleOptionsSchema = z
   .optional();
 
 export type SaleOptionsValues = z.infer<typeof saleOptionsSchema>;
+
+export const sellerSelectionSchema = z.object({
+  sellerId: z
+    .number({
+      required_error: 'El vendedor es requerido.',
+      invalid_type_error: 'El ID del vendedor debe ser un número.',
+    })
+    .int('El vendedor debe tener un ID entero.')
+    .positive('El ID del vendedor debe ser positivo.'),
+});
+
+export type SellerSelectionValues = z.infer<typeof sellerSelectionSchema>;

@@ -1,7 +1,5 @@
 'use server';
 
-import { z } from 'zod';
-
 import { getClients } from '@/app/services/clients';
 import {
   createSale,
@@ -26,11 +24,11 @@ import { collectSaleSchema } from '@/schemas/sales/collect-sale-schema';
 import { deleteSaleSchema } from '@/schemas/sales/delete-sale-schema';
 import { editSaleFullSchema } from '@/schemas/sales/edit-sale-full-schema';
 import { markAsDeliveredSchema } from '@/schemas/sales/mark-as-delivered-schema';
-import { saleOptionsSchema, type SaleOptionsValues } from '@/schemas/sales/sale-options-schema';
+import { sellerSelectionSchema, saleOptionsSchema, type SaleOptionsValues } from '@/schemas/sales/sale-options-schema';
 import { saleSchema } from '@/schemas/sales/sale-schema';
 import { getSalesListSchema } from '@/schemas/sales/sales-list-schema';
 
-const getSellerSaleOptionsAction = actionClient.schema(saleOptionsSchema).action(async ({ parsedInput }) => {
+export const getSellerSaleOptionsAction = actionClient.schema(saleOptionsSchema).action(async ({ parsedInput }) => {
   const user = await getCurrentUser();
 
   if (!user || user.role !== 'seller') {
@@ -55,7 +53,7 @@ export async function getSaleOptionsAction(input?: SaleOptionsValues) {
 }
 
 export const getSaleOptionsForOwnerAction = actionClient
-  .schema(z.object({ sellerId: z.number() }))
+  .schema(sellerSelectionSchema)
   .action(async ({ parsedInput }) => {
     const user = await getCurrentUser();
 
@@ -65,12 +63,12 @@ export const getSaleOptionsForOwnerAction = actionClient
 
     await assertUserCapability(user, 'sale.create');
 
-    const options = await getSaleOptionsForOwner(parsedInput.sellerId, user.id);
+    const options = await getSaleOptionsForOwner(parsedInput.sellerId, user.id, true);
 
     return { success: true, ...options };
   });
 
-const getOwnerSaleOptionsAction = actionClient.schema(saleOptionsSchema).action(async ({ parsedInput }) => {
+export const getOwnerSaleOptionsAction = actionClient.schema(saleOptionsSchema).action(async ({ parsedInput }) => {
   const user = await getCurrentUser();
 
   if (!user || user.role !== 'owner') {

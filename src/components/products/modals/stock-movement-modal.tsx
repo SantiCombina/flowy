@@ -30,6 +30,8 @@ interface StockMovementModalProps {
   isOpen: boolean;
   onClose: () => void;
   variant: PopulatedProductVariant | null;
+  latestVariant?: PopulatedProductVariant;
+  onConfirmBalance?: (variant: PopulatedProductVariant) => void;
   onSuccess?: (variantId: number, newStock: number) => void;
 }
 
@@ -51,7 +53,14 @@ const movementTypes = [
   },
 ] as const;
 
-export function StockMovementModal({ isOpen, onClose, variant, onSuccess }: StockMovementModalProps) {
+export function StockMovementModal({
+  isOpen,
+  onClose,
+  variant,
+  latestVariant,
+  onConfirmBalance,
+  onSuccess,
+}: StockMovementModalProps) {
   const [type, setType] = useState<'entry' | 'exit' | 'adjustment' | ''>('');
   const [quantity, setQuantity] = useState('');
   const [reason, setReason] = useState('');
@@ -66,17 +75,20 @@ export function StockMovementModal({ isOpen, onClose, variant, onSuccess }: Stoc
     onClose();
   };
 
+  const currentStock = latestVariant?.stock ?? variant?.stock;
+  const needsConfirmation = type === 'adjustment' && latestVariant && latestVariant.stock !== variant?.stock;
+
   const calculateNewStock = (): number | null => {
-    if (!variant || !type || !quantity) return null;
+    if (!variant || currentStock === undefined || !type || !quantity) return null;
 
     const qty = parseInt(quantity, 10);
     if (isNaN(qty) || qty < 0 || (type !== 'adjustment' && qty === 0)) return null;
 
     switch (type) {
       case 'entry':
-        return variant.stock + qty;
+        return currentStock + qty;
       case 'exit':
-        return variant.stock - qty;
+        return currentStock - qty;
       case 'adjustment':
         return qty;
       default:
@@ -85,28 +97,35 @@ export function StockMovementModal({ isOpen, onClose, variant, onSuccess }: Stoc
   };
 
   const newStock = calculateNewStock();
-  const isValid = type && quantity && newStock !== null && newStock >= 0;
+  const isValid = !needsConfirmation && type && quantity && newStock !== null && newStock >= 0;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!variant || !isValid) return;
+    if (!variant || !type || !isValid || isExecuting) return;
 
     const result = await executeAsync({
       variantId: variant.id,
-      type: type as 'entry' | 'exit' | 'adjustment',
+      type,
+      ...(type === 'adjustment' && { expectedStock: variant.stock }),
       quantity: parseInt(quantity, 10),
       reason: reason.trim() || undefined,
     });
 
     if (result?.serverError) {
+      invalidateQueries([['stockBalances']]);
       toast.error(result.serverError);
+      return;
+    }
+
+    if (result?.validationErrors) {
+      toast.error('Revisá la cantidad y el motivo del movimiento.');
       return;
     }
 
     if (result?.data?.success) {
       toast.success('Movimiento registrado');
-      invalidateQueries([queryKeys.products.list('', 1), queryKeys.history.list()]);
+      invalidateQueries([['stockBalances'], ['saleOptions'], queryKeys.history.list()]);
       onSuccess?.(variant.id, result.data.newStock);
       if (
         typeof result.data.newStock === 'number' &&
@@ -135,8 +154,25 @@ export function StockMovementModal({ isOpen, onClose, variant, onSuccess }: Stoc
         <ResponsiveModalBody className="space-y-4">
           <div className="rounded-lg bg-muted/50 p-3 space-y-1 shadow-sm">
             <p className="text-sm font-medium">{formatStockMovementVariantTitle(variant)}</p>
-            <p className="text-sm text-muted-foreground">Stock actual: {variant.stock} unidades</p>
+            <p className="text-sm text-muted-foreground">Stock actual: {currentStock} unidades</p>
           </div>
+
+          {needsConfirmation && latestVariant && (
+            <div role="alert" className="space-y-2 text-sm">
+              <p>
+                El stock cambió de {variant.stock} a {latestVariant.stock} unidades. Revisá el nuevo total antes de
+                guardar.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={isExecuting}
+                onClick={() => onConfirmBalance?.(latestVariant)}
+              >
+                Usar {latestVariant.stock} como saldo de referencia
+              </Button>
+            </div>
+          )}
 
           <div className="space-y-2">
             <Label>

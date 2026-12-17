@@ -1,7 +1,6 @@
 'use client';
 
 import { zodResolver } from '@hookform/resolvers/zod';
-import { useQueryClient } from '@tanstack/react-query';
 import { XCircle } from 'lucide-react';
 import { useAction } from 'next-safe-action/hooks';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -31,13 +30,11 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useFormDraft } from '@/hooks/use-form-draft';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { useServerActionQuery } from '@/hooks/use-server-action-query';
-import { queryKeys } from '@/lib/query-keys';
 import { planSaleStockRefresh } from '@/lib/sale-stock-refresh';
 import type { Client } from '@/payload-types';
 import { saleSchema, type SaleValues } from '@/schemas/sales/sale-schema';
 
-import { createSaleAction, getSaleOptionsAction, getSaleOptionsAsOwnerAction } from './actions';
+import { createSaleAction } from './actions';
 import { SaleCreationFlow } from './sale-creation-flow';
 import {
   AddProductSheet,
@@ -47,6 +44,7 @@ import {
   SaleFormSkeleton,
   useFirstItemsErrorMessage,
 } from './sale-form-parts';
+import { useSaleStock } from './use-sale-stock';
 
 interface NewSaleDialogProps {
   isOpen: boolean;
@@ -82,27 +80,7 @@ export function NewSaleDialog({ isOpen, onClose, onSuccess }: NewSaleDialogProps
   const canUseContactFields = user.capabilities?.includes('client.contact-fields') ?? false;
   const canManageZones = user.capabilities?.includes('zones.manage') ?? false;
   const isMobile = useIsMobile();
-  const queryClient = useQueryClient();
-  const forceRefreshRef = useRef(false);
-
-  const sellerQuery = useServerActionQuery({
-    queryKey: queryKeys.sales.options('seller'),
-    queryFn: () => getSaleOptionsAction({ forceRefresh: forceRefreshRef.current }),
-    enabled: isOpen && !isOwner,
-    staleTime: 60_000,
-  });
-
-  const ownerQuery = useServerActionQuery({
-    queryKey: queryKeys.sales.options('owner'),
-    queryFn: () => getSaleOptionsAsOwnerAction({ forceRefresh: forceRefreshRef.current }),
-    enabled: isOpen && isOwner,
-    staleTime: 60_000,
-  });
-
-  const optionsQuery = isOwner ? ownerQuery : sellerQuery;
-  const isLoadingOptions = optionsQuery.isPending;
-  const optionsResult = optionsQuery.data;
-  const isRefreshingStock = optionsQuery.isFetching;
+  const { variants, clients, isLoadingOptions, isRefreshingStock, stockError, refresh } = useSaleStock(isOpen);
   const { executeAsync: submitSale, isExecuting: isSubmitting } = useAction(createSaleAction);
 
   const [isClientModalOpen, setIsClientModalOpen] = useState(false);
@@ -113,8 +91,7 @@ export function NewSaleDialog({ isOpen, onClose, onSuccess }: NewSaleDialogProps
   const pendingCloseRef = useRef<(() => void) | null>(null);
   const [activeTab, setActiveTab] = useState('products');
 
-  const variants = optionsResult?.variants ?? [];
-  const localClients = clientsOverride ?? optionsResult?.clients ?? [];
+  const localClients = clientsOverride ?? clients;
 
   const form = useForm<SaleValues>({
     resolver: zodResolver(saleSchema),
@@ -179,38 +156,14 @@ export function NewSaleDialog({ isOpen, onClose, onSuccess }: NewSaleDialogProps
   };
 
   const handleRefreshStock = async () => {
-    if (forceRefreshRef.current || isRefreshingStock) return;
-
-    forceRefreshRef.current = true;
+    if (isRefreshingStock) return;
     try {
-      const result = await optionsQuery.refetch({
-        throwOnError: true,
-        cancelRefetch: false,
-      });
-      if (!result.data) {
-        throw new Error('No se recibieron datos del servidor');
-      }
-
-      const plan = planSaleStockRefresh(variants, result.data.variants, form.getValues('items'));
-      queryClient.setQueryData(queryKeys.sales.options(isOwner ? 'owner' : 'seller'), {
-        ...result.data,
-        variants: plan.variants,
-      });
-      for (const adjustment of plan.adjustments) {
-        form.setValue(`items.${adjustment.index}.quantity`, adjustment.quantity, {
-          shouldDirty: true,
-          shouldValidate: true,
-        });
-      }
-
-      toast.success('Stock actualizado');
-      if (plan.adjustments.length > 0) {
-        toast.warning(
-          'Se ajustaron las cantidades al stock disponible. Revisá los productos sin stock antes de registrar.',
-        );
-      }
-      if (plan.missingVariantIds.length > 0) {
-        toast.warning('No se encontraron algunos productos. Se conservaron sus datos sin actualizar el stock.');
+      const fresh = await refresh();
+      const plan = planSaleStockRefresh(variants, fresh, form.getValues('items'));
+      if (plan.adjustments.length || plan.missingVariantIds.length) {
+        toast.warning('Stock actualizado. Revisá los productos y las cantidades disponibles antes de registrar.');
+      } else {
+        toast.success('Stock actualizado');
       }
     } catch (error) {
       toast.error(
@@ -218,14 +171,12 @@ export function NewSaleDialog({ isOpen, onClose, onSuccess }: NewSaleDialogProps
           ? `No se pudo recargar el stock: ${error.message}`
           : 'No se pudo recargar el stock. Intentá nuevamente.',
       );
-    } finally {
-      forceRefreshRef.current = false;
     }
   };
 
   const handleNewClientSuccess = (newClient: Client) => {
     setClientsOverride((prev) => {
-      const base = prev ?? optionsResult?.clients ?? [];
+      const base = prev ?? clients;
       if (base.some((c) => c.id === newClient.id)) return base;
       return [...base, { id: newClient.id, name: newClient.name }];
     });
@@ -393,6 +344,11 @@ export function NewSaleDialog({ isOpen, onClose, onSuccess }: NewSaleDialogProps
                     )}
                   </ResponsiveModalBody>
 
+                  {stockError && (
+                    <p role="alert" className="text-sm text-destructive">
+                      El stock puede estar desactualizado. Volvé a cargarlo.
+                    </p>
+                  )}
                   {serverError && (
                     <div
                       role="alert"

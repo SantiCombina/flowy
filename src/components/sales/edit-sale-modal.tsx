@@ -3,8 +3,9 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { XCircle } from 'lucide-react';
 import { useAction } from 'next-safe-action/hooks';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { type UseFormReturn, useFieldArray, useForm, useWatch } from 'react-hook-form';
+import { toast } from 'sonner';
 
 import type { SaleClientOption, SaleRow } from '@/app/services/sales';
 import { ClientModal } from '@/components/clients/client-modal';
@@ -18,13 +19,11 @@ import {
 } from '@/components/ui/responsive-modal';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { useServerActionQuery } from '@/hooks/use-server-action-query';
-import { queryKeys } from '@/lib/query-keys';
 import type { Client } from '@/payload-types';
 import { editSaleFullSchema, type EditSaleFullValues } from '@/schemas/sales/edit-sale-full-schema';
 import { type SaleValues } from '@/schemas/sales/sale-schema';
 
-import { editSaleFullAction, getSaleOptionsAction, getSaleOptionsForOwnerAction } from './actions';
+import { editSaleFullAction } from './actions';
 import {
   AddProductSheet,
   DetailsTab,
@@ -33,6 +32,7 @@ import {
   SaleFormSkeleton,
   useFirstItemsErrorMessage,
 } from './sale-form-parts';
+import { useSaleStock } from './use-sale-stock';
 
 interface EditSaleModalProps {
   isOpen: boolean;
@@ -42,31 +42,19 @@ interface EditSaleModalProps {
   isSeller: boolean;
 }
 
-export function EditSaleModal({ isOpen, onClose, onSuccess, sale, isSeller }: EditSaleModalProps) {
+export function EditSaleModal({ isOpen, onClose, onSuccess, sale }: EditSaleModalProps) {
   const user = useUser();
   const canUseCredit = user.capabilities?.includes('sale.credit') ?? user?.role === 'owner';
   const canUsePersonalStock = user.capabilities?.includes('inventory.mobile') ?? user?.role === 'owner';
   const canUseContactFields = user.capabilities?.includes('client.contact-fields') ?? false;
   const canManageZones = user.capabilities?.includes('zones.manage') ?? false;
   const isMobile = useIsMobile();
-  const { data: sellerOptions, isPending: isLoadingSellerOptions } = useServerActionQuery({
-    queryKey: queryKeys.sales.options('seller'),
-    queryFn: () => getSaleOptionsAction(),
-    enabled: isOpen && isSeller,
-    staleTime: 60_000,
-  });
-  const { data: ownerOptions, isPending: isLoadingOwnerOptions } = useServerActionQuery({
-    queryKey: queryKeys.sales.options('owner', sale.sellerId),
-    queryFn: () => getSaleOptionsForOwnerAction({ sellerId: sale.sellerId }),
-    enabled: isOpen && !isSeller,
-    staleTime: 60_000,
-  });
+  const { variants, clients, isLoadingOptions, stockError, isRefreshingStock, refresh } = useSaleStock(
+    isOpen,
+    sale.sellerId,
+  );
   const { executeAsync: submitEdit, isExecuting: isSubmitting } = useAction(editSaleFullAction);
-
-  const isLoadingOptions = isSeller ? isLoadingSellerOptions : isLoadingOwnerOptions;
-  const variants = isSeller ? (sellerOptions?.variants ?? []) : (ownerOptions?.variants ?? []);
-  const clients = isSeller ? (sellerOptions?.clients ?? []) : (ownerOptions?.clients ?? []);
-
+  const initializedSale = useRef<number | null>(null);
   const [serverError, setServerError] = useState<string | null>(null);
   const [isClientModalOpen, setIsClientModalOpen] = useState(false);
   const [clientsOverride, setClientsOverride] = useState<SaleClientOption[] | null>(null);
@@ -115,8 +103,12 @@ export function EditSaleModal({ isOpen, onClose, onSuccess, sale, isSeller }: Ed
   }, [canUseCredit, paymentMethod, form]);
 
   useEffect(() => {
-    if (!isOpen) return;
-
+    if (!isOpen) {
+      initializedSale.current = null;
+      return;
+    }
+    if (initializedSale.current === sale.id) return;
+    initializedSale.current = sale.id;
     form.reset({
       saleId: sale.id,
       paymentMethod: sale.paymentMethod ?? 'credit',
@@ -131,6 +123,15 @@ export function EditSaleModal({ isOpen, onClose, onSuccess, sale, isSeller }: Ed
       checkDueDate: sale.checkDueDate ?? undefined,
     });
   }, [isOpen, sale, form]);
+
+  const handleRefreshStock = async () => {
+    try {
+      await refresh();
+      toast.success('Stock actualizado');
+    } catch {
+      toast.error('No se pudo actualizar el stock.');
+    }
+  };
 
   const handleClose = () => {
     setClientsOverride(null);
@@ -260,6 +261,8 @@ export function EditSaleModal({ isOpen, onClose, onSuccess, sale, isSeller }: Ed
                     </div>
                     <TabsContent value="products" className="mt-0 px-6 py-4">
                       <ProductsTab
+                        onRefreshStock={handleRefreshStock}
+                        isRefreshingStock={isRefreshingStock}
                         form={form as unknown as UseFormReturn<SaleValues>}
                         fields={fields}
                         remove={remove}
@@ -282,6 +285,8 @@ export function EditSaleModal({ isOpen, onClose, onSuccess, sale, isSeller }: Ed
                   <div className="grid h-full grid-cols-1 gap-6 overflow-hidden lg:grid-cols-2">
                     <div className="flex min-h-0 flex-col">
                       <ProductsTab
+                        onRefreshStock={handleRefreshStock}
+                        isRefreshingStock={isRefreshingStock}
                         form={form as unknown as UseFormReturn<SaleValues>}
                         fields={fields}
                         remove={remove}
@@ -302,6 +307,11 @@ export function EditSaleModal({ isOpen, onClose, onSuccess, sale, isSeller }: Ed
                   </div>
                 )}
 
+                {stockError && (
+                  <p role="alert" className="text-sm text-destructive">
+                    El stock puede estar desactualizado. Volvé a cargarlo.
+                  </p>
+                )}
                 {serverError && (
                   <div className="flex items-start gap-2 px-6 pb-4">
                     <div className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 w-full">

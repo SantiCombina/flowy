@@ -8,7 +8,9 @@ import type { CreatedSaleRecord } from '@/lib/created-sale-share';
 import { calculatePrice, moneyEquals, multiplyMoney, roundMoney } from '@/lib/money';
 import { notifyEvent } from '@/lib/notify';
 import { resolveId } from '@/lib/payload-utils';
+import { publishStockRefresh } from '@/lib/publish-stock-refresh';
 import { lockSaleForUpdate } from '@/lib/sale-payment-ledger';
+import { lockStockForUpdate } from '@/lib/stock-locks';
 import { formatCurrency } from '@/lib/utils';
 import { formatSaleVariantDisplayName } from '@/lib/variant-display-name';
 import type { Sale } from '@/payload-types';
@@ -101,7 +103,8 @@ export interface SaleRow {
   items: SaleItemDetail[];
 }
 
-async function _getSaleOptions(sellerId: number, ownerId: number): Promise<SaleOptions> {
+async function _getSaleOptions(sellerId: number, ownerId: number, forceRefresh = false): Promise<SaleOptions> {
+  if (forceRefresh) return _getSaleOptions(sellerId, ownerId);
   const payload = await getPayloadClient();
 
   const [variantsResult, inventoryResult, clientsResult] = await Promise.all([
@@ -162,14 +165,15 @@ async function _getSaleOptions(sellerId: number, ownerId: number): Promise<SaleO
 }
 
 export async function getSaleOptions(sellerId: number, ownerId: number, forceRefresh = false): Promise<SaleOptions> {
-  if (forceRefresh) {
-    return _getSaleOptions(sellerId, ownerId);
-  }
-
-  return unstable_cache(async () => _getSaleOptions(sellerId, ownerId), ['sale-options', String(ownerId)], {
-    revalidate: 60 * 2,
-    tags: [cacheTags.saleOptions(ownerId)],
-  })();
+  if (forceRefresh) return _getSaleOptions(sellerId, ownerId);
+  return unstable_cache(
+    async () => _getSaleOptions(sellerId, ownerId),
+    ['sale-options', String(ownerId), String(sellerId)],
+    {
+      revalidate: 60 * 2,
+      tags: [cacheTags.saleOptions(ownerId)],
+    },
+  )();
 }
 
 export async function createSale(sellerId: number, ownerId: number, data: SaleValues): Promise<CreatedSaleRecord> {
@@ -190,11 +194,24 @@ export async function createSale(sellerId: number, ownerId: number, data: SaleVa
   }> = [];
 
   let sale: Sale | undefined;
+  let sellerName: string;
   let total = 0;
   let variantDisplayNames: Record<number, string> = {};
 
   try {
+    const sellerUser = await payload.findByID({
+      collection: 'users',
+      id: sellerId,
+      depth: 0,
+      overrideAccess: true,
+      req: { transactionID },
+    });
+    if (!sellerUser || (sellerId !== ownerId && resolveId(sellerUser.owner) !== ownerId)) {
+      throw new Error('Vendedor no encontrado');
+    }
+    sellerName = sellerUser.name;
     const variantIds = data.items.map((item) => item.variantId);
+    await lockStockForUpdate(payload.db.sessions, transactionID, ownerId, variantIds, sellerId);
     const variantsResult = await payload.find({
       collection: 'product-variants',
       where: {
@@ -231,7 +248,11 @@ export async function createSale(sellerId: number, ownerId: number, data: SaleVa
       const inventoryResult = await payload.find({
         collection: 'mobile-seller-inventory',
         where: {
-          and: [{ seller: { equals: sellerId } }, { variant: { in: personalVariantIds } }],
+          and: [
+            { owner: { equals: ownerId } },
+            { seller: { equals: sellerId } },
+            { variant: { in: personalVariantIds } },
+          ],
         },
         limit: personalVariantIds.length,
         overrideAccess: true,
@@ -399,16 +420,10 @@ export async function createSale(sellerId: number, ownerId: number, data: SaleVa
     throw error;
   }
 
+  await publishStockRefresh(ownerId);
   for (const notification of lowStockNotifications) {
     await notifyEvent(notification);
   }
-
-  const sellerUser = await payload.findByID({
-    collection: 'users',
-    id: sellerId,
-    overrideAccess: true,
-  });
-  const sellerName = sellerUser?.name ?? 'Vendedor';
 
   await notifyEvent({
     recipientId: ownerId,
@@ -424,12 +439,7 @@ export async function createSale(sellerId: number, ownerId: number, data: SaleVa
     revalidateTag(cacheTags.sales(sellerId));
     revalidateTag(cacheTags.sales(ownerId));
     revalidateTag(cacheTags.dashboard());
-    revalidateTag(cacheTags.dashboardPerOwner(ownerId));
-    revalidateTag(cacheTags.productDemand(ownerId));
-    revalidateTag(cacheTags.products(ownerId));
-    revalidateTag(cacheTags.history(ownerId));
     revalidateTag(cacheTags.clientsDebts(ownerId));
-    revalidateTag(cacheTags.saleOptions(ownerId));
   } catch {}
 
   return { sale: sale as Sale, variantDisplayNames };
@@ -960,14 +970,14 @@ async function restoreItemStock(
 ): Promise<void> {
   const variantId = resolveId(item.variant) ?? 0;
 
-  if (item.stockSource === 'warehouse') {
+  if (item.stockSource !== 'personal') {
     const variant = await payload.findByID({
       collection: 'product-variants',
       id: variantId,
       overrideAccess: true,
       req: { transactionID },
     });
-    if (!variant) return;
+    if (!variant || resolveId(variant.owner) !== ownerId) throw new Error('Variante no encontrada');
     const newStock = variant.stock + item.quantity;
     await payload.update({
       collection: 'product-variants',
@@ -995,13 +1005,13 @@ async function restoreItemStock(
     const { docs } = await payload.find({
       collection: 'mobile-seller-inventory',
       where: {
-        and: [{ seller: { equals: saleSellerId } }, { variant: { equals: variantId } }],
+        and: [{ owner: { equals: ownerId } }, { seller: { equals: saleSellerId } }, { variant: { equals: variantId } }],
       },
       limit: 1,
       overrideAccess: true,
       req: { transactionID },
     });
-    if (!docs[0]) return;
+    if (!docs[0]) throw new Error('No se encontró el inventario personal de la venta');
     const newQty = docs[0].quantity + item.quantity;
     await payload.update({
       collection: 'mobile-seller-inventory',
@@ -1070,6 +1080,13 @@ export async function deleteSale(saleId: number, callerId: number, callerRole: '
       });
     }
 
+    await lockStockForUpdate(
+      payload.db.sessions,
+      transactionID,
+      saleOwnerId,
+      sale.items.map((item) => resolveId(item.variant) ?? 0),
+      saleSellerId,
+    );
     for (const item of sale.items) {
       await restoreItemStock(payload, item, saleSellerId, saleOwnerId, `Venta #${saleId} eliminada`, transactionID);
     }
@@ -1082,6 +1099,7 @@ export async function deleteSale(saleId: number, callerId: number, callerRole: '
     });
 
     await payload.db.commitTransaction(transactionID);
+    await publishStockRefresh(saleOwnerId);
 
     try {
       revalidateTag(cacheTags.sales(callerId));
@@ -1089,12 +1107,7 @@ export async function deleteSale(saleId: number, callerId: number, callerRole: '
       if (saleOwnerId) {
         revalidateTag(cacheTags.sales(saleOwnerId));
         revalidateTag(cacheTags.dashboard());
-        revalidateTag(cacheTags.dashboardPerOwner(saleOwnerId));
-        revalidateTag(cacheTags.productDemand(saleOwnerId));
-        revalidateTag(cacheTags.products(saleOwnerId));
         revalidateTag(cacheTags.clientsDebts(saleOwnerId));
-        revalidateTag(cacheTags.saleOptions(saleOwnerId));
-        revalidateTag(cacheTags.history(saleOwnerId));
       }
     } catch {}
   } catch (error) {
@@ -1132,6 +1145,14 @@ export async function editSaleFull(
     const saleSellerId = resolveId(sale.seller) ?? callerId;
     const saleOwnerId = resolveId(sale.owner) ?? callerId;
 
+    const editVariantIds = data.items.map((item) => item.variantId);
+    await lockStockForUpdate(
+      payload.db.sessions,
+      transactionID,
+      saleOwnerId,
+      [...sale.items.map((item) => resolveId(item.variant) ?? 0), ...editVariantIds],
+      saleSellerId,
+    );
     for (const item of sale.items) {
       await restoreItemStock(
         payload,
@@ -1143,10 +1164,9 @@ export async function editSaleFull(
       );
     }
 
-    const editVariantIds = data.items.map((item) => item.variantId);
     const editVariantsResult = await payload.find({
       collection: 'product-variants',
-      where: { id: { in: editVariantIds } },
+      where: { and: [{ owner: { equals: saleOwnerId } }, { id: { in: editVariantIds } }] },
       depth: 1,
       limit: editVariantIds.length,
       overrideAccess: true,
@@ -1161,7 +1181,11 @@ export async function editSaleFull(
       const editInventoryResult = await payload.find({
         collection: 'mobile-seller-inventory',
         where: {
-          and: [{ seller: { equals: saleSellerId } }, { variant: { in: editPersonalVariantIds } }],
+          and: [
+            { owner: { equals: saleOwnerId } },
+            { seller: { equals: saleSellerId } },
+            { variant: { in: editPersonalVariantIds } },
+          ],
         },
         limit: editPersonalVariantIds.length,
         overrideAccess: true,
@@ -1280,6 +1304,7 @@ export async function editSaleFull(
     });
 
     await payload.db.commitTransaction(transactionID);
+    await publishStockRefresh(saleOwnerId);
 
     try {
       revalidateTag(cacheTags.sales(callerId));
@@ -1287,12 +1312,7 @@ export async function editSaleFull(
       if (saleOwnerId) {
         revalidateTag(cacheTags.sales(saleOwnerId));
         revalidateTag(cacheTags.dashboard());
-        revalidateTag(cacheTags.dashboardPerOwner(saleOwnerId));
-        revalidateTag(cacheTags.productDemand(saleOwnerId));
-        revalidateTag(cacheTags.products(saleOwnerId));
         revalidateTag(cacheTags.clientsDebts(saleOwnerId));
-        revalidateTag(cacheTags.saleOptions(saleOwnerId));
-        revalidateTag(cacheTags.history(saleOwnerId));
       }
     } catch {}
   } catch (error) {
@@ -1333,8 +1353,12 @@ export async function markAsDelivered(saleId: number, callerId: number, callerRo
   } catch {}
 }
 
-export async function getSaleOptionsForOwner(sellerId: number, ownerId: number): Promise<SaleOptions> {
-  return getSaleOptions(sellerId, ownerId);
+export async function getSaleOptionsForOwner(
+  sellerId: number,
+  ownerId: number,
+  forceRefresh = false,
+): Promise<SaleOptions> {
+  return getSaleOptions(sellerId, ownerId, forceRefresh);
 }
 
 async function _getProductDemandSummary(ownerId: number): Promise<Record<number, VariantDemandSummary>> {
