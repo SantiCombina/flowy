@@ -3,7 +3,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { XCircle } from 'lucide-react';
 import { useAction } from 'next-safe-action/hooks';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { type UseFormReturn, useFieldArray, useForm, useWatch } from 'react-hook-form';
 import { toast } from 'sonner';
 
@@ -19,6 +19,7 @@ import {
 } from '@/components/ui/responsive-modal';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { getSaleEditVariants } from '@/lib/stock-balances';
 import type { Client } from '@/payload-types';
 import { editSaleFullSchema, type EditSaleFullValues } from '@/schemas/sales/edit-sale-full-schema';
 import { type SaleValues } from '@/schemas/sales/sale-schema';
@@ -53,6 +54,7 @@ export function EditSaleModal({ isOpen, onClose, onSuccess, sale }: EditSaleModa
     isOpen,
     sale.sellerId,
   );
+  const editVariants = useMemo(() => getSaleEditVariants(variants, sale.items), [variants, sale.items]);
   const { executeAsync: submitEdit, isExecuting: isSubmitting } = useAction(editSaleFullAction);
   const initializedSale = useRef<number | null>(null);
   const [serverError, setServerError] = useState<string | null>(null);
@@ -266,7 +268,7 @@ export function EditSaleModal({ isOpen, onClose, onSuccess, sale }: EditSaleModa
                         form={form as unknown as UseFormReturn<SaleValues>}
                         fields={fields}
                         remove={remove}
-                        variants={variants}
+                        variants={editVariants}
                         onAddProduct={handleOpenAddProduct}
                         itemError={itemsError}
                         canUsePersonalStock={canUsePersonalStock}
@@ -290,7 +292,7 @@ export function EditSaleModal({ isOpen, onClose, onSuccess, sale }: EditSaleModa
                         form={form as unknown as UseFormReturn<SaleValues>}
                         fields={fields}
                         remove={remove}
-                        variants={variants}
+                        variants={editVariants}
                         onAddProduct={handleOpenAddProduct}
                         itemError={itemsError}
                         canUsePersonalStock={canUsePersonalStock}

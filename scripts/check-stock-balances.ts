@@ -1,13 +1,60 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { createQuantityInputControl } from '../src/components/ui/quantity-input';
 import { queryKeys } from '../src/lib/query-keys';
 import { planSaleStockRefresh } from '../src/lib/sale-stock-refresh';
-import { findStockConflicts, catalogChanged, mergeSaleBalances, stockEdit } from '../src/lib/stock-balances';
+import {
+  catalogChanged,
+  findStockConflicts,
+  getSaleEditVariants,
+  mergeSaleBalances,
+  stockEdit,
+} from '../src/lib/stock-balances';
 import { updateVariantActionSchema } from '../src/schemas/products/product-actions-schema';
 import { productEditSchema } from '../src/schemas/products/product-edit-schema';
 import type { SaleValues } from '../src/schemas/sales/sale-schema';
 import { registerStockMovementSchema } from '../src/schemas/stock-movements/stock-movement-schema';
+
+test('submitting an edit preserves sold quantities even when less stock remains', () => {
+  const oreo = {
+    variantId: 1,
+    price: 30,
+    warehouseStock: 2,
+    personalStock: 0,
+    productName: 'Oreo',
+  };
+  const added = { ...oreo, variantId: 2, productName: 'Chocolinas' };
+  const [first, second] = getSaleEditVariants(
+    [oreo, added],
+    [
+      { variantId: 1, quantity: 10, stockSource: 'warehouse' },
+      { variantId: 1, quantity: 5, stockSource: 'personal' },
+    ],
+  );
+  assert.deepEqual(first, { ...oreo, warehouseStock: 12, personalStock: 5 });
+  assert.deepEqual(second, added);
+  assert.equal(oreo.warehouseStock, 2);
+  assert.equal(oreo.personalStock, 0);
+
+  const form = new EventTarget();
+  const submitted: number[] = [];
+  for (const [quantity, max] of [
+    [1, second.warehouseStock],
+    [10, first.warehouseStock],
+    [5, first.personalStock],
+  ]) {
+    const input = { value: String(quantity) };
+    createQuantityInputControl({
+      getInput: () => input,
+      min: 1,
+      max,
+      onChange: (value) => submitted.push(value),
+    }).attachFormSubmit(form);
+  }
+  form.dispatchEvent(new Event('submit'));
+  assert.deepEqual(submitted, [1, 10, 5]);
+});
 
 test('an unmodified variant never resubmits stock even when variants change order', () => {
   const initial = new Map([

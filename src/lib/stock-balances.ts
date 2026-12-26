@@ -1,4 +1,4 @@
-import type { SaleVariantOption } from '@/app/services/sales';
+import type { SaleItemDetail, SaleVariantOption } from '@/app/services/sales';
 
 export interface StockBalance {
   variantId: number;
@@ -24,6 +24,21 @@ export function mergeSaleBalances(variants: SaleVariantOption[], balances?: Read
     if (!balance) return { ...variant, warehouseStock: 0, personalStock: 0 };
     return { ...variant, ...balance };
   });
+}
+
+export function getSaleEditVariants(
+  variants: readonly SaleVariantOption[],
+  originalItems: readonly Pick<SaleItemDetail, 'variantId' | 'stockSource' | 'quantity'>[],
+) {
+  const editable = variants.map((variant) => ({ ...variant }));
+  const byId = new Map(editable.map((variant) => [variant.variantId, variant]));
+  for (const item of originalItems) {
+    const variant = byId.get(item.variantId);
+    if (!variant) continue;
+    if (item.stockSource === 'personal') variant.personalStock += item.quantity;
+    else variant.warehouseStock += item.quantity;
+  }
+  return editable;
 }
 
 export interface StockConflict {
